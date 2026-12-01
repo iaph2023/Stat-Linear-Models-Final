@@ -1,0 +1,155 @@
+---
+title: "Math 158 Final Project: Final Data Setup"
+author: "Cooper Berry, Ian Palmer, Laila Stipanov"
+date: today
+format:
+  pdf:
+    toc: false
+    number-sections: false
+    geometry: margin=1in
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+
+This file builds the final dataset used in every later analysis (model selection, research question 2, and forecasting). It repeats the cleaning steps from the preliminary analysis and applies the two decisions we made in the diagnostics. At the end it saves everything to `setup_data.RData`, so the other files can load identical data with one line:
+
+```r
+load("setup_data.RData")
+```
+
+Render this file first whenever the data or any of these decisions change.
+
+```{r}
+#| label: packages
+library(dplyr)
+library(tidyr)
+```
+
+## Reading and cleaning the data
+
+These steps are unchanged from the preliminary analysis (`preliminary_analysis.qmd`, Data section). We read the World Bank export, drop the footer rows, convert the `".."` missing-value code to `NA`, and give the indicators short names. `raw` is never modified.
+
+```{r}
+#| label: clean
+raw <- read.csv("wdi_2019.csv")
+
+long <- raw[!is.na(raw$Series.Code) & nzchar(trimws(raw$Series.Code)), ]
+long$value <- as.numeric(na_if(trimws(long$X2019..YR2019.), ".."))
+
+indicator_names <- c(
+  "Life expectancy at birth, total (years)" = "life_expectancy",
+  "GDP per capita, PPP (constant 2021 international $)" = "gdp",
+  "People using at least basic sanitation services (% of population)" = "sanitation",
+  "Current health expenditure per capita, PPP (current international $)" =
+    "health_expenditure",
+  "People using at least basic drinking water services (% of population)" =
+    "drinking_water",
+  "Immunization, measles (% of children ages 12-23 months)" = "measles_immunization",
+  "Prevalence of undernourishment (% of population)" = "undernourishment"
+)
+long$variable <- unname(indicator_names[long$Series.Name])
+long <- long[!is.na(long$variable),
+             c("Country.Name", "Country.Code", "variable", "value")]
+```
+
+Next we reshape to one row per country and drop the three regional aggregates (Euro area, North America, South Asia), which are not countries.
+
+```{r}
+#| label: reshape
+wdi <- as.data.frame(pivot_wider(long, names_from = variable, values_from = value))
+rownames(wdi) <- wdi$Country.Name
+wdi <- wdi[!wdi$Country.Code %in% c("EMU", "NAC", "SAS"), ]
+nrow(wdi)
+```
+
+## Complete cases and the holdout
+
+As in the preliminary analysis (Missing data section), we keep the 157 countries with all seven variables. As required by the project guidelines, we set aside 5% of them (8 countries) for forecasting. We use the same seed as the preliminary analysis (Holding out 5% of countries section) so the test set does not change, and the check below stops the render if it ever does.
+
+```{r}
+#| label: holdout
+preds <- c("gdp", "health_expenditure", "sanitation", "drinking_water",
+           "measles_immunization", "undernourishment")
+wdi_cc <- na.omit(wdi[, c("life_expectancy", preds)])
+nrow(wdi_cc)
+
+set.seed(47)
+test_idx <- sample(nrow(wdi_cc), ceiling(0.05 * nrow(wdi_cc)))
+test  <- wdi_cc[test_idx, ]
+train <- wdi_cc[-test_idx, ]
+
+expected_test <- c("China", "Trinidad and Tobago", "Afghanistan", "Vanuatu",
+                   "Belize", "Canada", "Syrian Arab Republic", "Suriname")
+stopifnot(setequal(rownames(test), expected_test))
+rownames(test)
+```
+
+The test countries are used only once, at the very end, to evaluate forecasts from our final model.
+
+## Decisions from the diagnostics
+
+**Removing the Central African Republic.** Its 2019 life expectancy is recorded as 31.5 years, about 21 years below any other country, while the World Health Organization estimates about 53 (preliminary analysis, Sanity checks section). In the diagnostics file (`diagnostics.qmd`), it was by far the most influential point, with a Cook's distance of 1.06 (Section 3), and it was the main reason the constant variance and normality checks failed (Sections 1 and 2). Refitting without it changed which predictors were significant (Section 4). Since the value is very likely a data error, we remove it from the training data. It was not drawn into the test set, so the test set is unchanged.
+
+```{r}
+#| label: drop-car
+train <- train[rownames(train) != "Central African Republic", ]
+nrow(train)
+```
+
+**Log-transforming GDP and health expenditure.** In the preliminary analysis, life expectancy rose steeply with both variables at low values and then leveled off (Life expectancy vs. each predictor section), and both were strongly right-skewed (histograms). On the log scale both relationships were roughly linear (GDP and health expenditure on a log scale section). We add log versions as new columns, applied to both the training and test sets.
+
+Life expectancy itself stays in years. The Box-Cox check in the diagnostics file (Section 6) pointed toward a power above 1 rather than a log, and keeping years makes the coefficients easy to interpret.
+
+```{r}
+#| label: logs
+add_logs <- function(d) {
+  d$log_gdp <- log(d$gdp)
+  d$log_health_exp <- log(d$health_expenditure)
+  d
+}
+train <- add_logs(train)
+test  <- add_logs(test)
+```
+
+## The full model
+
+This is the starting point for model selection: the same six predictors as the initial model in the preliminary analysis, now with GDP and health expenditure on the log scale. Collinearity among GDP, health expenditure, sanitation, and drinking water (VIFs of about 6 to 7, diagnostics Section 5) is one reason we use model selection rather than simply keeping all six. We store the formula so everyone uses the same one.
+
+```{r}
+#| label: full-formula
+full_formula <- life_expectancy ~ log_gdp + log_health_exp + sanitation +
+  drinking_water + measles_immunization + undernourishment
+full_formula
+```
+
+## Cross-validation folds
+
+We will compare candidate models using 10-fold cross-validation on the training countries. Assigning each country to a fold once, here, means every model is tested on exactly the same splits, so their CV errors can be compared directly in one table.
+
+```{r}
+#| label: folds
+set.seed(47)
+folds <- sample(rep(1:10, length.out = nrow(train)))
+table(folds)
+```
+
+## Saving the setup
+
+```{r}
+#| label: save
+stopifnot(nrow(train) == 148, nrow(test) == 8)
+save(wdi, train, test, full_formula, folds, file = "setup_data.RData")
+```
+
+The saved file contains:
+
+| Object | Contents |
+|---|---|
+| `wdi` | All 214 countries, one row each |
+| `train` | 148 training countries (complete cases, Central African Republic removed, log columns added) |
+| `test` | 8 held-out countries for forecasting |
+| `full_formula` | The full six-predictor model |
+| `folds` | Fixed 10-fold CV assignment for `train` |
