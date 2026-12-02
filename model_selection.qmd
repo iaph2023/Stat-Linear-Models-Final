@@ -1,0 +1,454 @@
+---
+title: "Math 158 Final Project: Model Selection"
+author: "Cooper Berry, Ian Palmer, Laila Stipanov"
+date: today
+format:
+  pdf:
+    toc: false
+    number-sections: false
+    geometry: margin=1in
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+This file covers three steps: refitting the full model on our final data and rechecking its diagnostics (Part 1), selecting variables with several methods from the course (Part 2), and comparing the candidate models with cross-validation to choose a final model (Part 3).
+
+All data comes from `setup.qmd`, which removes the Central African Republic from training, adds log GDP and log health expenditure, and saves the training set (148 countries), the test set (8 countries), the full model formula, and fixed cross-validation folds.
+
+```{r}
+#| label: load
+library(faraway)   # vif()
+load("setup_data.RData")
+```
+
+# Part 1: The final full model
+
+## Fitting the model
+
+We refit the full model with all six predictors, now with GDP and health expenditure on the log scale and without the Central African Republic.
+
+```{r}
+#| label: fit-full
+lmod_full <- lm(full_formula, data = train)
+summary(lmod_full)
+n <- nobs(lmod_full)
+p <- length(coef(lmod_full))
+```
+
+**What we see:** The model explains about 85% of the variation in life expectancy ($R^2$ = 0.853, adjusted $R^2$ = 0.847), up from 82% in the initial model, with a residual standard error of about 3.0 years (down from 3.6). Three predictors are significant:
+
+- **Log health expenditure** (p < 0.001): doubling health spending per person is associated with about 1.9 more years of life expectancy ($2.70 \times \log 2$), holding the other variables constant.
+- **Sanitation** (p < 0.001): a 10 percentage point increase in basic sanitation is associated with about 1.0 more year.
+- **Measles immunization** (p = 0.02): a 10 point increase is associated with about 0.6 more years.
+
+Log GDP (p = 0.33), drinking water (p = 0.46), and undernourishment (p = 0.48) are not significant once the other variables are in the model.
+
+## 1. Constant variance
+
+Residuals vs. fitted values checks for constant variance and for any remaining curve in the relationship. Countries with |standardized residual| > 2.5 are labeled.
+
+```{r}
+#| label: resid-fitted
+plot(fitted(lmod_full), residuals(lmod_full), xlab = "Fitted life expectancy",
+     ylab = "Residuals", main = "Residuals vs Fitted", pch = 20, col = "gray40")
+abline(h = 0, col = "red")
+big <- abs(rstandard(lmod_full)) > 2.5
+text(fitted(lmod_full)[big], residuals(lmod_full)[big],
+     names(which(big)), pos = 4, cex = 0.7)
+
+# formal check (Faraway 6.1.1)
+summary(lm(sqrt(abs(residuals(lmod_full))) ~ fitted(lmod_full)))$coefficients
+```
+
+**What we see:** The spread of the residuals is wider for countries with lower fitted life expectancy, and the formal test is significant (p $\approx$ 0.03). The largest negative residuals belong to a group of southern African countries (Eswatini, South Africa, Botswana, Namibia) plus Nigeria. These countries have lower life expectancy than their spending and infrastructure would predict.
+
+## 2. Normality
+
+```{r}
+#| label: normality
+qqnorm(residuals(lmod_full), main = "Normal Q-Q Plot of Residuals", pch = 20)
+qqline(residuals(lmod_full), col = "red")
+shapiro.test(residuals(lmod_full))
+```
+
+**What we see:** The points follow the line in the middle but fall below it in the lower tail, and the Shapiro-Wilk test rejects normality (p $\approx$ 0.0002). Unlike in the initial model, this is not caused by one point. It comes from the same group of countries with large negative residuals.
+
+## 3. Unusual observations
+
+We use the cutoffs from lecture: leverage $h_i > 2p/n$, |standardized residual| > 2, and Cook's distance > $4/n$.
+
+```{r}
+#| label: unusual
+c(leverage_cutoff = 2 * p / n, cooks_cutoff = 4 / n)
+
+unusual <- data.frame(leverage  = hatvalues(lmod_full),
+                      std_resid = rstandard(lmod_full),
+                      cooks_d   = cooks.distance(lmod_full))
+flagged <- unusual[abs(unusual$std_resid) > 2 | unusual$cooks_d > 4 / n, ]
+round(flagged[order(-flagged$cooks_d), ], 3)
+
+# Bonferroni outlier test (Faraway 6.2.2)
+stud <- rstudent(lmod_full)
+stud[which.max(abs(stud))]
+qt(0.05 / (2 * n), n - p - 1)
+```
+
+**What we see:**
+
+- **Outliers:** 11 of 148 countries have |standardized residual| > 2, a bit more than the roughly 7 expected by chance. Eswatini is the only formal outlier (studentized residual of $-4.0$, beyond the Bonferroni cutoff of about 3.7).
+- **Influence:** No single country dominates the fit. The largest Cook's distance is Nigeria at about 0.15, compared to 1.06 for the Central African Republic in the initial model.
+
+```{r}
+#| label: drop-most-influential
+most_inf <- rownames(unusual)[which.max(unusual$cooks_d)]
+most_inf
+lmod_drop <- update(lmod_full, data = train[rownames(train) != most_inf, ])
+signif(cbind(full = coef(lmod_full), dropped = coef(lmod_drop)), 3)
+```
+
+**What we see:** Most coefficients change only slightly. Log GDP and log health expenditure shift more (0.83 to 1.33 and 2.70 to 2.32), which reflects their collinearity: since they carry the same information, small changes in the data move weight between them. No single country changes which predictors matter.
+
+**Why we keep these countries:** The Central African Republic was removed because its value was almost certainly a data error. These countries are different. Their low life expectancies are real and are consistent with the severe HIV epidemics in southern Africa. HIV prevalence is not in our data, so the model cannot account for it. Removing real observations just to improve the fit would make our results look better than they are, so we keep them and note the missing variable as a limitation.
+
+## 4. Linearity
+
+Partial residual plots check whether the log transformations straightened the relationships for GDP and health expenditure.
+
+```{r}
+#| label: partial-residuals
+#| fig-width: 9
+#| fig-height: 6
+par(mfrow = c(2, 3))
+termplot(lmod_full, partial.resid = TRUE, smooth = panel.smooth,
+         col.res = "gray40")
+par(mfrow = c(1, 1))
+```
+
+**What we see:** The partial residual plots look roughly linear, and the smoothed curves (dashed) follow the fitted lines closely. The strong curves from the EDA are gone, so the log transformations worked.
+
+## 5. Collinearity
+
+```{r}
+#| label: vif
+vif(lmod_full)
+cor(train$log_gdp, train$log_health_exp)
+```
+
+**What we see:** Collinearity is now the biggest issue. Log GDP and log health expenditure have VIFs of about 15 and 14 and a correlation of 0.96, higher than before the log transformation (VIFs of about 7 and 6). Sanitation and drinking water are around 7. This explains why log GDP is not significant: once health spending is in the model, GDP adds almost no new information. It also means these coefficients are unstable, which is the main reason we need model selection in Part 2.
+
+## 6. Robust regression check
+
+Since the residuals have a heavy lower tail, we refit the model with robust regression (Lecture 9, Faraway 8.4), which downweights countries with large residuals instead of removing them. If the coefficients barely change, our conclusions are not being driven by the outliers.
+
+```{r}
+#| label: robust
+lmod_rlm <- MASS::rlm(full_formula, data = train)
+round(cbind(OLS = coef(lmod_full), Robust = coef(lmod_rlm)), 3)
+```
+
+**What we see:** The robust coefficients are close to the least squares ones, and the same three predictors stand out. The outliers make the residuals non-normal, but they do not change what the model says.
+
+## Summary of Part 1
+
+| Check | Finding | What it means |
+|---|---|---|
+| Fit | $R^2$ = 0.853; log health expenditure, sanitation, and measles significant | Better fit than the initial model |
+| Constant variance | Wider spread at low life expectancy (p $\approx$ 0.03) | Driven by a group of southern African countries |
+| Normality | Rejected; heavy lower tail | Same countries; with n = 148, t-tests are still reasonable, and cross-validation in Part 3 does not rely on normality |
+| Outliers and influence | Eswatini is a formal outlier; no single influential point | Real values, likely reflecting HIV; kept and noted as a limitation |
+| Linearity | Log transformations removed the curvature | Keep log GDP and log health expenditure |
+| Collinearity | VIFs of about 15 for log GDP and log health expenditure | Model selection should remove redundant predictors |
+| Robust regression | Coefficients barely change | Conclusions are not driven by outliers |
+
+# Part 2: Model selection
+
+Part 1 showed that the full model contains redundant predictors: log GDP and log health expenditure are almost perfectly correlated, and three of the six predictors are not significant. We now let the data choose which predictors to keep, using the three types of methods from Lecture 11 and Lecture 12 (Faraway Ch. 10 and 11):
+
+1. **Testing-based:** backward elimination using p-values.
+2. **Criterion-based:** best subsets with adjusted $R^2$, Mallows' $C_p$, AIC, and BIC, plus stepwise AIC.
+3. **Shrinkage:** the lasso.
+
+Using several methods matters because each has weaknesses. If they agree, we can be more confident in the result. All models are fit on the same 148 training countries, so their criteria can be compared directly.
+
+## 1. Backward elimination
+
+Following Lecture 11, we start with all six predictors and remove the one with the highest p-value above 0.05, refit, and repeat until every remaining predictor is significant.
+
+```{r}
+#| label: backward
+round(summary(lmod_full)$coefficients[, 4], 4)
+
+# Step 1: undernourishment has the highest p-value
+lmod_b1 <- update(lmod_full, . ~ . - undernourishment)
+round(summary(lmod_b1)$coefficients[, 4], 4)
+
+# Step 2: drinking water has the highest p-value
+lmod_b2 <- update(lmod_b1, . ~ . - drinking_water)
+round(summary(lmod_b2)$coefficients[, 4], 4)
+
+# Step 3: log GDP has the highest p-value
+lmod_b3 <- update(lmod_b2, . ~ . - log_gdp)
+summary(lmod_b3)
+```
+
+**What we see:** Backward elimination removes undernourishment (p = 0.48), then drinking water (p = 0.36), then log GDP (p = 0.44). The final model keeps **log health expenditure, sanitation, and measles immunization**, all significant at the 0.05 level, with an adjusted $R^2$ of 0.848, essentially the same as the full model with half the predictors.
+
+As Lecture 11 warns, the p-values in the final model overstate the importance of the remaining predictors, because they were chosen for being significant. They should not be read literally, which is one reason we also use criterion-based methods.
+
+## 2. Best subsets
+
+With only six predictors, `regsubsets` can check all 63 possible models and report the best model of each size. We compare the best models using four criteria:
+
+| Criterion | Goal | Tendency |
+|---|---|---|
+| Adjusted $R^2$ | Maximize | Favors larger models |
+| Mallows' $C_p$ | Smallest model with $C_p \le p$ | Moderate |
+| AIC | Minimize | Moderate |
+| BIC | Minimize | Favors smaller models |
+
+```{r}
+#| label: regsubsets
+library(leaps)
+b  <- regsubsets(full_formula, data = train)
+rs <- summary(b)
+rs$which
+
+n_params <- 2:7   # number of parameters (intercept + predictors)
+aic <- n * log(rs$rss / n) + 2 * n_params
+
+subsets <- data.frame(predictors = 1:6, adj_r2 = round(rs$adjr2, 4),
+                      cp = round(rs$cp, 2), aic = round(aic, 2),
+                      bic = round(rs$bic, 2))
+subsets
+```
+
+```{r}
+#| label: regsubsets-plots
+#| fig-width: 8
+#| fig-height: 6
+par(mfrow = c(2, 2))
+plot(n_params, rs$adjr2, type = "b", xlab = "Number of parameters",
+     ylab = "Adjusted R-squared")
+plot(n_params, rs$cp, type = "b", xlab = "Number of parameters",
+     ylab = "Mallows' Cp")
+abline(0, 1, col = "red")   # Cp = p line
+plot(n_params, aic, type = "b", xlab = "Number of parameters", ylab = "AIC")
+plot(n_params, rs$bic, type = "b", xlab = "Number of parameters", ylab = "BIC")
+par(mfrow = c(1, 1))
+```
+
+**What we see:**
+
+- **Adjusted $R^2$, $C_p$, and AIC** all choose the same three-predictor model as backward elimination: log health expenditure, sanitation, and measles immunization. It is the smallest model with $C_p$ below the $C_p = p$ line (2.9 vs. 4).
+- **BIC** prefers the two-predictor model with just **log health expenditure and sanitation**. BIC penalizes extra predictors more heavily, and the two models are nearly tied under BIC.
+- The best model of each size always includes log health expenditure, and every model with two or more predictors includes sanitation. These two are the core of every model.
+
+## 3. Stepwise AIC
+
+`step()` adds or drops one variable at a time to reduce AIC (Lecture 11). With six predictors it is not needed to find the best model, since `regsubsets` already checked all of them, but it serves as a check. We also run it with the BIC penalty ($k = \log n$).
+
+```{r}
+#| label: step
+step_aic <- step(lmod_full, trace = 0)
+step_aic$anova
+formula(step_aic)
+
+step_bic <- step(lmod_full, k = log(n), trace = 0)
+formula(step_bic)
+```
+
+**What we see:** Stepwise AIC drops the same three variables in the same order and ends at the same three-predictor model. Stepwise BIC continues one step further and drops measles immunization, matching the BIC choice from best subsets.
+
+## 4. Lasso
+
+The lasso (Lecture 12, Faraway 11.4) takes a different approach: instead of keeping or dropping variables, it shrinks all coefficients toward zero and sets the weakest ones exactly to zero. It suits our data because it handles collinearity well. Following the lecture, we use the `lars` package, which needs the predictors as a matrix, and choose the amount of shrinkage with 10-fold cross-validation.
+
+```{r}
+#| label: lasso-path
+library(lars)
+pred_names <- c("log_gdp", "log_health_exp", "sanitation", "drinking_water",
+                "measles_immunization", "undernourishment")
+trainx <- as.matrix(train[, pred_names])
+trainy <- train$life_expectancy
+
+lasso_mod <- lars(trainx, trainy)
+plot(lasso_mod)
+lasso_mod$actions   # order in which predictors enter
+```
+
+**What we see:** The path shows the order in which predictors enter as the penalty is relaxed. Log health expenditure enters first, followed by sanitation, then log GDP and measles immunization. Undernourishment and drinking water enter last, so they are the least useful predictors, which matches the other methods.
+
+```{r}
+#| label: lasso-cv
+set.seed(47)
+cv_lasso <- cv.lars(trainx, trainy, K = 10)
+opt_frac <- cv_lasso$index[which.min(cv_lasso$cv)]
+opt_frac
+
+lasso_coef <- predict(lasso_mod, s = opt_frac, type = "coef", mode = "fraction")$coef
+round(lasso_coef, 4)
+```
+
+**What we see:** Cross-validation chooses a fraction of about 0.92. At this level, all six coefficients are still nonzero, so the lasso shrinks the coefficients rather than dropping any predictors. The weakest predictors are shrunk the most: drinking water goes from $-0.031$ to $-0.013$ and undernourishment from 0.028 to 0.020. The CV error curve is nearly flat from a fraction of about 0.7 to 1, so the lasso does not strongly prefer one model over its neighbors. This is consistent with the other methods: several nearby models predict about equally well.
+
+## Candidate models
+
+The methods agree on a clear core. Log health expenditure and sanitation appear in every selected model, and measles immunization is added by every method except BIC. We carry these candidates into Part 3:
+
+| Model | Predictors | Chosen by |
+|---|---|---|
+| Full | All six | Baseline from Part 1 |
+| Three-predictor | Log health expenditure, sanitation, measles immunization | Backward elimination, adjusted $R^2$, $C_p$, AIC, stepwise AIC |
+| Two-predictor | Log health expenditure, sanitation | BIC, stepwise BIC |
+| Lasso | All six, with shrunken coefficients | Lasso with cross-validation |
+| GDP only | Log GDP | Comparison model for research question 2 |
+
+```{r}
+#| label: candidates
+candidates <- list(
+  full      = full_formula,
+  three     = life_expectancy ~ log_health_exp + sanitation + measles_immunization,
+  two       = life_expectancy ~ log_health_exp + sanitation,
+  gdp_only  = life_expectancy ~ log_gdp
+)
+```
+
+One finding stands out: **log GDP is dropped by every testing- and criterion-based method**. This does not mean income is unrelated to life expectancy. On its own, log GDP is strongly related to it. Rather, GDP and health spending are so closely linked (r = 0.96) that once health spending is in the model, GDP adds almost nothing. We return to this in research question 2.
+
+# Part 3: Comparing models with cross-validation
+
+The methods in Part 2 judge models by how well they fit the training data, with a penalty for size. A more direct test is how well each model **predicts countries it has not seen**. We use 10-fold cross-validation: each model is fit on 9 of the 10 folds and predicts the remaining one, repeated so every country is predicted once. We summarize the errors with the root mean squared error (RMSE), the typical prediction error in years.
+
+Every model uses the same folds (created in `setup.qmd`), so differences in CV error reflect the models, not how the countries happened to be split. The 8 test countries are still untouched.
+
+## Cross-validation error for each model
+
+```{r}
+#| label: cv-function
+cv_rmse <- function(formula) {
+  sq_err <- numeric(nrow(train))
+  for (k in 1:10) {
+    fit  <- lm(formula, data = train[folds != k, ])
+    pred <- predict(fit, newdata = train[folds == k, ])
+    sq_err[folds == k] <- (train$life_expectancy[folds == k] - pred)^2
+  }
+  sqrt(mean(sq_err))
+}
+```
+
+For the lasso, we refit the lasso path within each fold and predict at the fraction chosen in Part 2.
+
+```{r}
+#| label: cv-lasso
+lasso_sq_err <- numeric(nrow(train))
+for (k in 1:10) {
+  fit  <- lars(trainx[folds != k, ], trainy[folds != k])
+  pred <- predict(fit, trainx[folds == k, ], s = opt_frac, mode = "fraction")$fit
+  lasso_sq_err[folds == k] <- (trainy[folds == k] - pred)^2
+}
+lasso_cv_rmse <- sqrt(mean(lasso_sq_err))
+```
+
+## Comparison table
+
+```{r}
+#| label: comparison
+fits <- lapply(candidates, lm, data = train)
+
+comparison <- data.frame(
+  predictors = sapply(fits, function(m) length(coef(m)) - 1),
+  adj_r2     = sapply(fits, function(m) summary(m)$adj.r.squared),
+  AIC        = sapply(fits, AIC),
+  BIC        = sapply(fits, BIC),
+  cv_rmse    = sapply(candidates, cv_rmse)
+)
+comparison["lasso", ] <- c(sum(lasso_coef != 0), NA, NA, NA, lasso_cv_rmse)
+
+comparison <- comparison[order(comparison$cv_rmse), ]
+round(comparison, 3)
+
+ord <- order(comparison$cv_rmse, decreasing = TRUE)
+dotchart(comparison$cv_rmse[ord], labels = rownames(comparison)[ord],
+         xlab = "10-fold CV RMSE (years)", pch = 19)
+```
+
+**What we see:**
+
+- **AIC and BIC here are on a different scale than in Part 2** because R's `AIC()` and `BIC()` include constants that the lecture formula leaves out. Only differences between models matter, and the rankings are the same: the three-predictor model has the lowest AIC, and the two-predictor model has the lowest BIC by about 0.5.
+
+- **The two-predictor model has the lowest CV error**, about 3.03 years, with the three-predictor model essentially tied (about 3.04). The difference of about 0.01 years is far smaller than the typical prediction error, so the two models predict equally well.
+- **The lasso is close behind** (about 3.08).
+- **The full model does slightly worse** than the smaller models. Its extra three predictors add noise rather than predictive power, which is the cost of including redundant, collinear variables.
+- **The GDP-only model is clearly the worst**, with a CV error of about 3.7 years, roughly 20% larger than the models with public health variables. This is a preview of research question 2.
+
+## Choosing the final model
+
+The two-predictor and three-predictor models are both reasonable choices. The two-predictor model had the lowest CV error, but only by about 0.01 years. That gap is far smaller than the typical prediction error of about 3 years and could easily reverse with a different random split of the countries. The two models predict equally well, so we use the other evidence to decide.
+
+We choose the **three-predictor model: log health expenditure, sanitation, and measles immunization.**
+
+- **Most methods chose it.** Backward elimination, adjusted $R^2$, Mallows' $C_p$, AIC, and stepwise AIC all selected this model. Only BIC, which penalizes extra predictors most heavily, preferred the two-predictor model.
+- **Measles immunization adds to the fit.** A nested F-test comparing the two models shows that adding measles significantly improves the model (below).
+- **It better answers our research question.** We set out to identify which public health factors are associated with life expectancy. Immunization is a direct public health intervention, so keeping it tells us more than the two-predictor model.
+
+```{r}
+#| label: two-vs-three
+anova(lm(candidates$two, data = train), lm(candidates$three, data = train))
+```
+
+**What we see:** Adding measles immunization reduces the residual sum of squares from 1304.8 to 1266.0, a significant improvement (F = 4.42, p = 0.037). Measles adds real explanatory power beyond health expenditure and sanitation, though the effect is modest.
+
+The two-predictor model remains a valid, simpler alternative. Importantly, both models lead to the same main conclusions: the coefficients for health expenditure and sanitation are nearly identical in the two models, so our findings about these factors do not depend on which one we choose. The measles effect is smaller and less certain (p $\approx$ 0.04), and its p-value is somewhat overstated because the model was chosen in part for being significant (Lecture 11).
+
+```{r}
+#| label: final-model
+final_formula <- candidates$three
+lmod_final <- lm(final_formula, data = train)
+summary(lmod_final)
+vif(lmod_final)
+```
+
+**What we see:** The final model explains about 85% of the variation in life expectancy ($R^2$ = 0.851), almost exactly as much as the full model with half the predictors. All three predictors are significant:
+
+- **Log health expenditure:** doubling health spending per person is associated with about 2.2 more years of life expectancy ($3.15 \times \log 2$).
+- **Sanitation:** a 10 percentage point increase in basic sanitation is associated with about 0.9 more years.
+- **Measles immunization:** a 10 percentage point increase is associated with about 0.5 more years.
+
+The VIFs are now all below 4, compared to about 15 in the full model, so collinearity is no longer a problem and the coefficients are stable.
+
+```{r}
+#| label: final-diagnostics
+#| fig-width: 9
+#| fig-height: 4
+par(mfrow = c(1, 2))
+plot(fitted(lmod_final), residuals(lmod_final), xlab = "Fitted", ylab = "Residuals",
+     main = "Residuals vs Fitted", pch = 20, col = "gray40")
+abline(h = 0, col = "red")
+qqnorm(residuals(lmod_final), main = "Normal Q-Q Plot", pch = 20)
+qqline(residuals(lmod_final), col = "red")
+par(mfrow = c(1, 1))
+```
+
+**What we see:** The residual plots look like the full model's from Part 1: no strong curve, somewhat wider spread at lower life expectancy, and a heavy lower tail from the same southern African countries. Removing predictors did not create new problems.
+
+## Saving the final model
+
+We save the final formula and fitted model so the research question 2 and forecasting analyses can load them, the same way they load the setup data:
+
+```{r}
+#| label: save-final
+save(final_formula, lmod_final, file = "final_model.RData")
+```
+
+To use it, add `load("final_model.RData")` after `load("setup_data.RData")`.
+
+# Summary
+
+| Step | Result |
+|---|---|
+| Full model (Part 1) | $R^2$ = 0.853; severe collinearity between log GDP and log health expenditure (VIFs about 15); non-normal residuals from a group of southern African countries, kept because they are real data |
+| Model selection (Part 2) | Log health expenditure and sanitation chosen by every method; measles chosen by all but BIC; log GDP dropped by every testing and criterion-based method |
+| Cross-validation (Part 3) | Two- and three-predictor models essentially tied (CV RMSE about 3.0 years); GDP-only model predicts worst (about 3.7 years) |
+| Final model | Life expectancy ~ log health expenditure + sanitation + measles immunization |
