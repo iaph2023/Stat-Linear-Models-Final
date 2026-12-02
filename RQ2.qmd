@@ -1,0 +1,76 @@
+---
+title: "Math 158 Final Project: Research Question Two"
+author: "Cooper Berry, Ian Palmer, Laila Stipanov"
+date: today
+format:
+  pdf:
+    toc: false
+    number-sections: false
+    geometry: margin=1in
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+In this file, we compare a model including GDP alone with the full model to determine whether socioeconomic and health indicators provide explanatory power beyond GDP. We then construct confidence intervals for the coefficients of the final model and standardize the predictors and response to compare the relative strengths of their associations with life expectancy.
+
+# Part 4: GDP vs the full model
+
+## R Squared Comparison
+
+```{r}
+lmod_full <- lm(life_expectancy ~ log_gdp + log_health_exp + sanitation + drinking_water + measles_immunization + undernourishment, data = train)
+lmod_gdp <- lm(life_expectancy ~ log_gdp, data = train)
+summary(lmod_full)
+summary(lmod_gdp)
+```
+
+The full model has an R squared of 0.853 and an adjusted R squared of 0.8468, while the model with only logged GDP as a predictor has an R squared of 0.7726 and an adjusted R squared of 0.771. The full model explains an additional 8.04 percentage points of the variation in life expectancy. Its higher adjusted R squared indicates that the full model fits better even after penalizing for additional predictors.
+
+## Nested F-Test
+
+```{r}
+anova(lmod_gdp, lmod_full)
+
+```
+
+The p-value is less than 0.05, so we reject the null hypothesis that all the predictor coefficients besides GDP are equal to zero. This is consistent with the R squared comparison.
+
+# Part 5: Interpreting the Final Model
+
+## Confidence Intervals
+
+We construct 95% confidence intervals to assess the uncertainty associated with the estimated coefficients.
+
+```{r}
+confint(lmod_final, level = 0.95)
+```
+
+- **Log health expenditure:** A one-unit increase in log health expenditure per capita is associated with an estimated increase in mean life expectancy of between 2.528 and 3.769 years, holding all other predictors constant.
+
+- **Sanitation:** A one-percentage-point increase in access to basic sanitation services is associated with an estimated increase in mean life expectancy of between 0.054 and 0.120 years, holding all other predictors constant.
+
+- **Measles immunization:** A one-percentage-point increase in measles immunization is associated with an estimated increase in mean life expectancy of between 0.003 and 0.096 years, holding all other predictors constant.
+
+Since the predictors in the final model were selected using the same data used to estimate the coefficients, the confidence intervals and p-values do not account for uncertainty associated with the model selection process. As a result, the confidence intervals may be too narrow, and the statistical significance of the predictors may be overstated.
+
+## Standardizing the Coefficients
+
+Since the predictors in our final model are measured on different scales, their unstandardized coefficients cannot be directly compared. We therefore standardize both the predictors and response in order to compare their associations with life expectancy.
+
+```{r}
+lmod_standardized <- lm(scale(life_expectancy) ~ scale(log_health_exp) + scale(sanitation) + scale(measles_immunization), data = train)
+summary(lmod_standardized)
+```
+
+Holding all other predictors constant, the standardized coefficients can be interpreted as:
+
+- **Health expenditure:** A one standard deviation increase in log health expenditure is associated with a 0.583 standard deviation increase in life expectancy.
+
+<!-- -->
+
+- **Sanitation:** A one standard deviation increase in sanitation is associated with a 0.322 standard deviation increase in life expectancy.
+- **Measles immunization:** A one standard deviation increase in measles immunization is associated with a 0.086 standard deviation increase in life expectancy.
+
+Log health expenditure has the largest standardized coefficient, indicating that it has the strongest association with life expectancy on a standardized scale, holding the other predictors constant. Because our analysis uses observational data, the estimated coefficients describe associations between the predictors and life expectancy rather than causal relationships.
