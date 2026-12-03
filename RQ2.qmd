@@ -13,6 +13,12 @@ execute:
   message: false
 ---
 
+```{r}
+#| label: load
+load("setup_data.RData")
+load("final_model.RData")
+```
+
 In this file, we compare a model including GDP alone with the full model to determine whether socioeconomic and health indicators provide explanatory power beyond GDP. We then construct confidence intervals for the coefficients of the final model and standardize the predictors and response to compare the relative strengths of their associations with life expectancy.
 
 # Part 4: GDP vs the full model
@@ -20,7 +26,7 @@ In this file, we compare a model including GDP alone with the full model to dete
 ## R Squared Comparison
 
 ```{r}
-lmod_full <- lm(life_expectancy ~ log_gdp + log_health_exp + sanitation + drinking_water + measles_immunization + undernourishment, data = train)
+lmod_full <- lm(full_formula, data = train)
 lmod_gdp <- lm(life_expectancy ~ log_gdp, data = train)
 summary(lmod_full)
 summary(lmod_gdp)
@@ -35,7 +41,15 @@ anova(lmod_gdp, lmod_full)
 
 ```
 
-The p-value is less than 0.05, so we reject the null hypothesis that all the predictor coefficients besides GDP are equal to zero. This is consistent with the R squared comparison.
+The p-value is less than 0.05 (F = 15.44, p < 0.001), so we reject the null hypothesis that all the predictor coefficients besides GDP are equal to zero. This is consistent with the R squared comparison.
+
+We also test the reverse: does GDP add anything once the health variables are in the model?
+
+```{r}
+anova(lmod_final, update(lmod_final, . ~ . + log_gdp))
+```
+
+Adding log GDP to the final model does not significantly improve it (p $\approx$ 0.44). Together, these tests show that the public health variables explain substantial variation beyond GDP, but GDP explains almost nothing beyond the public health variables, largely because GDP and health spending are so strongly correlated (r = 0.96). The cross-validation results agree: the GDP-only model had a prediction error of about 3.7 years, compared with about 3.0 years for the final model.
 
 # Part 5: Interpreting the Final Model
 
@@ -60,7 +74,9 @@ Since the predictors in the final model were selected using the same data used t
 Since the predictors in our final model are measured on different scales, their unstandardized coefficients cannot be directly compared. We therefore standardize both the predictors and response in order to compare their associations with life expectancy.
 
 ```{r}
-lmod_standardized <- lm(scale(life_expectancy) ~ scale(log_health_exp) + scale(sanitation) + scale(measles_immunization), data = train)
+lmod_standardized <- lm(scale(life_expectancy) ~ scale(log_health_exp) +
+                          scale(sanitation) + 
+                          scale(measles_immunization), data = train)
 summary(lmod_standardized)
 ```
 
