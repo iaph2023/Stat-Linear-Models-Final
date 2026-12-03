@@ -1,0 +1,106 @@
+---
+title: "part6_forecasting"
+author: "Cooper Berry, Ian Palmer, Laila Stipanov"
+date: today
+format:
+  pdf:
+    toc: false
+    number-sections: false
+    geometry: margin=1in
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: load
+load("setup_data.RData")
+load("final_model.RData")
+```
+
+# Part 6: Forecasting Life Expectancy
+
+We held out 8 countries (about 5% of the complete-case data) before fitting and selecting our model. We now use the final three-predictor model to predict life expectancy for these countries and evaluate how well the model performs on unseen data.
+
+## Predictions and Prediction Intervals
+
+```{r}
+#| label: predictions
+pred <- predict(lmod_final, newdata = test, interval = "prediction",
+                level = 0.95)
+
+forecasts <- data.frame(
+  Country = rownames(test),
+  Actual = test$life_expectancy,
+  Predicted = pred[, "fit"],
+  Lower = pred[, "lwr"],
+  Upper = pred[, "upr"],
+  Error = test$life_expectancy - pred[, "fit"],
+  row.names = NULL
+)
+
+knitr::kable(forecasts, digits = 2,
+             col.names = c("Country", "Actual", "Predicted", "Lower 95%",
+                           "Upper 95%", "Error"))
+```
+
+We use prediction intervals rather than confidence intervals because we are predicting life expectancy for individual countries, not the mean life expectancy of countries with a given set of predictors. The error is calculated as the actual value minus the predicted value, so a negative error means the model overpredicts life expectancy and a positive error means it underpredicts life expectancy.
+
+## Evaluating the Predictions
+
+```{r}
+#| label: test-error
+rmse <- sqrt(mean(forecasts$Error^2))
+mae <- mean(abs(forecasts$Error))
+
+inside <- forecasts$Actual >= forecasts$Lower &
+          forecasts$Actual <= forecasts$Upper
+
+coverage <- mean(inside)
+
+round(c(RMSE = rmse, MAE = mae, Coverage = coverage), 3)
+sum(inside)
+```
+
+The test RMSE is `r round(rmse, 2)` years, and the mean absolute error is `r round(mae, 2)` years. For comparison, the final model had a 10-fold cross-validation RMSE of about 3.04 years on the training data.
+
+Of the 8 test countries, `r sum(inside)` have actual life expectancies within their 95% prediction intervals. This gives an observed coverage of `r round(100 * coverage, 1)`%. Since the test set is small, this coverage alone is not enough to determine whether the intervals are well calibrated.
+
+```{r}
+#| label: largest-error
+forecasts[which.max(abs(forecasts$Error)), ]
+```
+
+The largest absolute prediction error is for `r forecasts$Country[which.max(abs(forecasts$Error))]`, where the predicted life expectancy differs from the actual life expectancy by `r round(max(abs(forecasts$Error)), 2)` years. The model does not capture every factor that contributes to differences in life expectancy between countries.
+
+## Visualizing the Predictions
+
+```{r}
+#| label: prediction-plot
+#| fig-width: 8
+#| fig-height: 5
+par(mar = c(4, 12, 3, 1))
+y <- rev(seq_len(nrow(forecasts)))
+
+plot(forecasts$Predicted, y, type = "n", yaxt = "n", ylab = "",
+     xlim = range(forecasts$Lower, forecasts$Upper, forecasts$Actual),
+     ylim = c(0.5, nrow(forecasts) + 1.5),
+     xlab = "Life expectancy (years)",
+     main = "Life Expectancy Predictions")
+axis(2, at = y, labels = forecasts$Country, las = 1, cex.axis = 0.8)
+segments(forecasts$Lower, y, forecasts$Upper, y, col = "gray50", lwd = 2)
+points(forecasts$Predicted, y, pch = 19, col = "steelblue")
+points(forecasts$Actual, y, pch = 17, col = "red3")
+legend("top", legend = c("Predicted", "Actual", "95% prediction interval"),
+       col = c("steelblue", "red3", "gray50"),
+       pch = c(19, 17, NA), lty = c(NA, NA, 1),
+       horiz = TRUE, bty = "n", cex = 0.8)
+par(mar = c(5.1, 4.1, 4.1, 2.1))
+```
+
+The blue points show the predicted life expectancy for each country, the red triangles show the actual values, and the horizontal lines show the 95% prediction intervals.
+
+## Conclusion
+
+The holdout gives us an additional check on the predictive performance of the final model beyond cross-validation. With only three predictors, we obtain a test RMSE of `r round(rmse, 2)` years. The prediction intervals should be interpreted with some caution given the non-normal residuals and somewhat wider residual spread at lower fitted values observed in our diagnostics. Additionally, we are predicting life expectancy for held-out countries using 2019 predictors, not forecasting life expectancy in future years.
