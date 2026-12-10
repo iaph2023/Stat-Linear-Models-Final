@@ -1,0 +1,686 @@
+---
+title: "Beyond GDP: Public Health and Life Expectancy Across Countries"
+subtitle: "Math 158 Final Project"
+author: "Cooper Berry, Ian Palmer, Laila Stipanov"
+date: today
+format:
+  pdf:
+    toc: false
+    number-sections: true
+    geometry: margin=1in
+    fig-pos: "H"
+    include-in-header:
+      text: |
+        \usepackage{float}
+bibliography: references.bib
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: packages
+library(dplyr)
+library(tidyr)
+library(faraway)   # vif()
+library(leaps)     # regsubsets()
+library(lars)      # lasso
+library(knitr)     # kable()
+
+# p-value formatting for tables
+fmt_p <- function(p) ifelse(p < 0.001, "< 0.001", sprintf("%.3f", p))
+
+# readable labels for tables
+nice <- c(gdp = "GDP per capita (per 1,000)",
+          health_expenditure = "Health expenditure (per 1,000)",
+          log_gdp = "log GDP per capita",
+          log_health_exp = "log health expenditure",
+          sanitation = "Basic sanitation (%)",
+          drinking_water = "Basic drinking water (%)",
+          measles_immunization = "Measles immunization (%)",
+          undernourishment = "Undernourishment (%)")
+```
+
+```{r}
+#| label: data
+# Same steps as setup.qmd: raw (untouched CSV) -> long (cleaned) -> wdi (one row per country)
+raw <- read.csv("wdi_2019.csv")
+
+long <- raw[!is.na(raw$Series.Code) & nzchar(trimws(raw$Series.Code)), ]
+long$value <- as.numeric(na_if(trimws(long$X2019..YR2019.), ".."))
+
+indicator_names <- c(
+  "Life expectancy at birth, total (years)" = "life_expectancy",
+  "GDP per capita, PPP (constant 2021 international $)" = "gdp",
+  "People using at least basic sanitation services (% of population)" = "sanitation",
+  "Current health expenditure per capita, PPP (current international $)" =
+    "health_expenditure",
+  "People using at least basic drinking water services (% of population)" =
+    "drinking_water",
+  "Immunization, measles (% of children ages 12-23 months)" = "measles_immunization",
+  "Prevalence of undernourishment (% of population)" = "undernourishment"
+)
+long$variable <- unname(indicator_names[long$Series.Name])
+long <- long[!is.na(long$variable),
+             c("Country.Name", "Country.Code", "variable", "value")]
+
+wdi <- as.data.frame(pivot_wider(long, names_from = variable, values_from = value))
+rownames(wdi) <- wdi$Country.Name
+wdi <- wdi[!wdi$Country.Code %in% c("EMU", "NAC", "SAS"), ]   # regional aggregates
+
+preds <- c("gdp", "health_expenditure", "sanitation", "drinking_water",
+           "measles_immunization", "undernourishment")
+vars <- c("life_expectancy", preds)
+wdi_cc <- na.omit(wdi[, vars])                                  # 157 complete cases
+
+# 5% holdout for forecasting (same seed as every earlier file)
+set.seed(47)
+test_idx  <- sample(nrow(wdi_cc), ceiling(0.05 * nrow(wdi_cc)))
+test      <- wdi_cc[test_idx, ]
+train_all <- wdi_cc[-test_idx, ]                                # 149 countries
+expected_test <- c("China", "Trinidad and Tobago", "Afghanistan", "Vanuatu",
+                   "Belize", "Canada", "Syrian Arab Republic", "Suriname")
+stopifnot(setequal(rownames(test), expected_test))
+
+# Final training data: Central African Republic removed, log columns added
+add_logs <- function(d) {
+  d$log_gdp <- log(d$gdp)
+  d$log_health_exp <- log(d$health_expenditure)
+  d
+}
+train <- add_logs(train_all[rownames(train_all) != "Central African Republic", ])
+test  <- add_logs(test)
+
+full_formula <- life_expectancy ~ log_gdp + log_health_exp + sanitation +
+  drinking_water + measles_immunization + undernourishment
+
+# Fixed 10-fold CV assignment shared by every model
+set.seed(47)
+folds <- sample(rep(1:10, length.out = nrow(train)))
+
+stopifnot(nrow(wdi) == 214, nrow(wdi_cc) == 157, nrow(train) == 148, nrow(test) == 8)
+```
+
+# Abstract {.unnumbered}
+
+Richer countries tend to live longer, but countries with similar incomes can differ by decades in life expectancy. Using 2019 World Development Indicators for 157 countries, we asked which economic and public health factors are most strongly associated with life expectancy, and whether public health indicators explain variation beyond GDP per capita. We held out 8 countries (5%) for forecasting, removed one likely data error, and log-transformed GDP and health spending. Backward elimination, best subsets (adjusted $R^2$, Mallows' $C_p$, AIC), and stepwise AIC all selected a three-predictor model with log health expenditure, basic sanitation, and measles immunization ($R^2$ = 0.851), and 10-fold cross-validation rated it essentially tied with the best alternative. Doubling health spending per person was associated with about 2.2 more years of life expectancy, a 10 percentage point increase in sanitation with about 0.9 more years, and a 10 point increase in measles coverage with about 0.5 more years. Adding the five public health predictors to a GDP-only model significantly improved the fit (F = 15.4, p < 0.001), while GDP added nothing once health spending, sanitation, and immunization were in the model (p = 0.44). On the held-out countries, the final model's typical prediction error was 3.7 years, and 7 of 8 countries fell inside their 95% prediction intervals. These results are associations, not causal effects, and several of the model's largest misses are southern African countries with severe HIV epidemics, which points to important omitted variables.
+
+# Introduction
+
+Life expectancy at birth is one of the most widely used summaries of a country's health, and it is strongly tied to income. @preston1975 showed that across countries, life expectancy rises steeply with income per person at low incomes and then levels off, a pattern now known as the Preston curve. @cutler2006 likewise describe a strong correlation between income and mortality both across countries and over time. Income is clearly not the whole story, though. In our data, Morocco and Nigeria have almost the same GDP per capita (about \$8,500 in purchasing power parity terms), yet Morocco's life expectancy is 74.2 years and Nigeria's is 53.0, a gap of 21 years. The two countries look very different on public health measures: Morocco spends about \$410 per person on health care compared to Nigeria's \$160, 86% of Moroccans use at least basic sanitation compared to 43% of Nigerians, and measles immunization is 99% versus 58%.
+
+This is not a new observation. Preston estimated that income growth alone would have raised world life expectancy by only 2.5 of the 12.2 years it gained between the 1930s and 1960s, and he attributed most of the gain (75 to 90%) to factors other than income [@preston1975]. @cutler2006 reach a similar conclusion. They tentatively identify the application of scientific knowledge and technology as the ultimate driver of mortality decline, downplay the direct role of income, and argue that health depends on countries' institutional ability and political will to put known technologies to use.
+
+Our predictors are concrete versions of those technologies. Unsafe water, sanitation, and hygiene are still a major global risk: @wolf2023 estimate that safe water, sanitation, and hygiene could have prevented about 1.4 million deaths in 2019, about 2.5% of all deaths that year. Vaccination has had an even larger historical impact. @shattock2024 estimate that vaccines averted 154 million deaths between 1974 and 2024, and measles vaccination alone accounts for 93.7 million of them. Health spending matters too: in 36 OECD countries from 1999 to 2018, @roffia2023 found that life expectancy rose with (logged) per capita health spending, at least up to a point. At the same time, @balkhi2021 found that some countries spend more on health care and still have shorter life expectancies, so spending alone does not guarantee better outcomes.
+
+We use country-level data from the World Bank to ask two questions:
+
+1. **Which economic and public health factors are most strongly associated with life expectancy across countries?** We expected health spending, sanitation, drinking water, and measles immunization to be positively associated with life expectancy, and undernourishment to be negatively associated, after adjusting for the other variables.
+2. **Do public health indicators explain variation in life expectancy beyond GDP per capita alone?** Formally, we test whether the coefficients on the five non-GDP predictors are all zero in a model that already contains GDP. Based on Preston's findings, we expected to reject this null hypothesis.
+
+Finally, we test how well our final model predicts life expectancy for 8 countries it never saw during model building.
+
+# Data Description
+
+## Source and collection
+
+Our data come from the World Bank's World Development Indicators [@worldbank_wdi], downloaded from DataBank for the year 2019. We chose 2019 because it is the most recent year before COVID-19 disrupted life expectancy in 2020 and 2021. The World Bank does not collect most of these numbers itself. It compiles them from national statistical offices and international agencies. Life expectancy comes mainly from the United Nations Population Division's *World Population Prospects* and national statistical offices, sanitation and drinking water come from the WHO/UNICEF Joint Monitoring Programme (which uses household surveys, censuses, and administrative data), and undernourishment comes from the UN Food and Agriculture Organization. Many values are therefore modeled estimates rather than direct counts, which matters for measurement error (@sec-limitations). @tbl-vars defines each variable.
+
+| Variable | WDI code | Definition |
+|:---|:---|:-------|
+| Life expectancy (response) | SP.DYN.LE00.IN | Years a newborn would live if 2019 mortality patterns stayed the same throughout its life |
+| GDP per capita | NY.GDP.PCAP.PP.KD | GDP per person, PPP, constant 2021 international dollars |
+| Health expenditure | SH.XPD.CHEX.PP.CD | Current health spending per person, PPP, current international dollars |
+| Basic sanitation | SH.STA.BASS.ZS | % of population using at least basic sanitation (improved facilities not shared with other households) |
+| Basic drinking water | SH.H2O.BASW.ZS | % of population using at least basic drinking water (improved source, round trip of 30 minutes or less) |
+| Measles immunization | SH.IMM.MEAS | % of children ages 12 to 23 months immunized against measles |
+| Undernourishment | SN.ITK.DEFC.ZS | % of population whose usual food intake does not meet their dietary energy needs |
+
+: Variables used in the analysis. All are country-level values for 2019. {#tbl-vars}
+
+## Cleaning and missing data
+
+The download covers 217 entries, three of which are regional aggregates (Euro area, North America, and South Asia) rather than countries. Removing them leaves 214 countries. Only 157 of these have all seven variables, and we use these complete cases throughout. Undernourishment causes most of the loss: it is missing for 48 countries, and 21 countries are missing only undernourishment. The 57 dropped countries are mostly small states and territories (for example Monaco, Andorra, and many Caribbean and Pacific islands), along with a few larger countries such as Venezuela, Yemen, and South Sudan. Their average life expectancy is 75.0 years compared to 72.2 for the countries we keep. Complete-case analysis is the simplest approach to missing data [@faraway2014, Ch. 13], and it gives unbiased results as long as the dropped countries do not differ systematically in how life expectancy relates to the predictors. We return to this assumption in the limitations.
+
+Two values needed special attention:
+
+- **Undernourishment floor.** Undernourishment is never reported below 2.5%. Fifty-six of the 166 countries with data (54 of our 157 complete cases) have a value of exactly 2.5, which is a reporting floor rather than a measurement, so the variable cannot distinguish among most wealthy countries.
+- **Central African Republic.** Its 2019 life expectancy is recorded as 31.5 years, more than 21 years below the next-lowest country (Chad, 53.0). The same World Bank series reports 50.6 years for 2020, 18.8 for 2022, and 57.4 for 2023 [@fred_car]. Swings like these are not possible for a real population, so we treat the 2019 value as a data error. We keep it in the initial model to show its effect, then remove it (@sec-initial).
+
+**Holdout set.** As required by the project guidelines, we set aside 5% of the complete cases (8 countries) before fitting any model: China, Trinidad and Tobago, Afghanistan, Vanuatu, Belize, Canada, Syria, and Suriname. They are used only once, in @sec-forecast. All other analysis uses the remaining 149 countries (148 after removing the Central African Republic).
+
+## Summary statistics and exploratory analysis
+
+```{r}
+#| label: tbl-summary
+#| tbl-cap: "Summary statistics for the 157 complete-case countries. The last column counts missing values among all 214 countries."
+var_labels <- c("Life expectancy (years)", "GDP per capita (PPP dollars)",
+                "Health expenditure (PPP dollars)", "Basic sanitation (%)",
+                "Basic drinking water (%)", "Measles immunization (%)",
+                "Undernourishment (%)")
+summ <- data.frame(
+  Variable = var_labels,
+  Mean     = sapply(wdi_cc[, vars], mean),
+  SD       = sapply(wdi_cc[, vars], sd),
+  Min      = sapply(wdi_cc[, vars], min),
+  Median   = sapply(wdi_cc[, vars], median),
+  Max      = sapply(wdi_cc[, vars], max),
+  Missing  = colSums(is.na(wdi[, vars])),
+  row.names = NULL
+)
+kable(summ, format = "pipe", digits = 1, format.args = list(big.mark = ","))
+```
+
+@tbl-summary shows three kinds of distributions. Life expectancy is left-skewed: most countries are between 65 and 85 years, with a longer tail of low values. GDP and health spending are strongly right-skewed, with means far above their medians because of a few very wealthy countries (health spending ranges from \$36 per person in Somalia to over \$10,500 in the United States). Sanitation, drinking water, and measles immunization are bunched near 100%; half of the countries have measles coverage of 92% or higher.
+
+```{r}
+#| label: fig-scatter
+#| fig-cap: "Life expectancy against each predictor for all countries with data. Red lines are lowess smoothers, which show the shape of each relationship without assuming it is linear. Morocco and Nigeria (blue) have nearly identical GDP per capita but a 21-year gap in life expectancy."
+#| fig-width: 10
+#| fig-height: 6.5
+pred_labels <- c("GDP per capita (PPP dollars)", "Health expenditure (PPP dollars)",
+                 "Basic sanitation (%)", "Basic drinking water (%)",
+                 "Measles immunization (%)", "Undernourishment (%)")
+par(mfrow = c(2, 3), mar = c(4.5, 4.5, 1, 1))
+for (i in seq_along(preds)) {
+  x  <- wdi[[preds[i]]]
+  ok <- complete.cases(x, wdi$life_expectancy)
+  plot(x, wdi$life_expectancy, xlab = pred_labels[i], ylab = "Life expectancy",
+       pch = 20, col = "gray40")
+  lines(lowess(x[ok], wdi$life_expectancy[ok]), col = "red", lwd = 2)
+  if (preds[i] == "gdp") {
+    hl <- c("Morocco", "Nigeria")
+    points(wdi[hl, "gdp"], wdi[hl, "life_expectancy"], pch = 19, col = "blue")
+    text(wdi[hl, "gdp"], wdi[hl, "life_expectancy"], hl, pos = 4, cex = 0.8,
+         col = "blue")
+  }
+}
+par(mfrow = c(1, 1))
+```
+
+Every predictor is clearly related to life expectancy (@fig-scatter). GDP and health spending rise steeply at low values and then level off, the same Preston-curve shape described in the introduction. A straight line would fit these two poorly, which led us to a log transformation (@sec-transform). Sanitation, drinking water, and immunization increase roughly linearly, and undernourishment decreases. The Central African Republic shows up as an isolated point at the bottom of every panel.
+
+```{r}
+#| label: tbl-cor
+#| tbl-cap: "Correlations among the variables for the 157 complete-case countries (before any transformation)."
+cor_tab <- round(cor(wdi_cc[, vars]), 2)
+short <- c("Life exp.", "GDP", "Health exp.", "Sanitation", "Water", "Measles",
+           "Undernour.")
+dimnames(cor_tab) <- list(short, short)
+kable(cor_tab, format = "pipe")
+```
+
+@tbl-cor shows that all six predictors are strongly correlated with life expectancy, with correlations from 0.64 (measles) to 0.84 (sanitation) in absolute value. The predictors are also strongly correlated with each other, especially GDP and health spending (r = 0.92) and sanitation and drinking water (r = 0.91). This told us early on to expect collinearity, which we check in @sec-collinearity.
+
+# Statistical Methodology
+
+## Initial model {#sec-initial}
+
+```{r}
+#| label: initial-model
+lmod_init <- lm(life_expectancy ~ gdp + health_expenditure + sanitation +
+                  drinking_water + measles_immunization + undernourishment,
+                data = train_all)
+lmod_init_noCAR <- update(lmod_init, data = train)
+```
+
+We started with an ordinary least squares model of life expectancy on all six predictors, untransformed, fit to the 149 training countries. It explains about 82% of the variation in life expectancy ($R^2$ = 0.821, adjusted $R^2$ = 0.814), with a residual standard error of 3.6 years. Sanitation and measles immunization are highly significant (p < 0.001), drinking water (p = 0.02) and health spending (p = 0.04) are significant, GDP is borderline (p = 0.08), and undernourishment is not significant (p = 0.68).
+
+```{r}
+#| label: fig-init-diag
+#| fig-cap: "Diagnostics for the initial model (149 countries). Left: residuals against fitted values, with countries whose standardized residual exceeds 2.5 in absolute value labeled. Right: Cook's distance for each country. The Central African Republic dominates both plots."
+#| fig-width: 10
+#| fig-height: 4.2
+par(mfrow = c(1, 2), mar = c(4.5, 4.5, 2, 1))
+plot(fitted(lmod_init), residuals(lmod_init), xlab = "Fitted life expectancy",
+     ylab = "Residuals", main = "Residuals vs Fitted", pch = 20, col = "gray40")
+abline(h = 0, col = "red")
+big <- abs(rstandard(lmod_init)) > 2.5
+text(fitted(lmod_init)[big], residuals(lmod_init)[big], names(which(big)),
+     pos = 4, cex = 0.7)
+plot(lmod_init, which = 4, sub.caption = "")
+par(mfrow = c(1, 1))
+```
+
+## Diagnostics for the initial model
+
+We checked the standard assumptions using the tools and cutoffs from class [@faraway2014, Ch. 6]: residuals against fitted values for constant variance and linearity, a normal Q-Q plot and Shapiro-Wilk test for normality, and leverage ($h_i > 2p/n$), standardized residuals ($|r_i| > 2$), and Cook's distance ($D_i > 4/n$) for unusual points. As a formal check of constant variance, we regressed $\sqrt{|\hat\varepsilon|}$ on the fitted values [@faraway2014, Sec. 6.1.1].
+
+One country dominated every diagnostic (@fig-init-diag). The Central African Republic has a standardized residual of $-6.6$ and a Cook's distance of 1.06, about three times the next-largest (the United States, 0.35). It is the main reason normality is rejected (Shapiro-Wilk p $\approx 6 \times 10^{-9}$) and the constant variance test is borderline (p $\approx$ 0.05). Without it, neither test is close to significant (p $\approx$ 0.09 and 0.44).
+
+```{r}
+#| label: tbl-car
+#| tbl-cap: "Initial model coefficients with and without the Central African Republic (CAR). GDP and health expenditure coefficients are per 1,000 PPP dollars. Removing one country changes which predictors are significant."
+co_all <- summary(lmod_init)$coefficients[-1, ]
+co_no  <- summary(lmod_init_noCAR)$coefficients[-1, ]
+per1000 <- c("gdp", "health_expenditure")
+co_all[per1000, 1] <- co_all[per1000, 1] * 1000
+co_no[per1000, 1]  <- co_no[per1000, 1] * 1000
+car_tab <- data.frame(
+  est_all = sprintf("%.3f", co_all[, 1]), p_all = fmt_p(co_all[, 4]),
+  est_no  = sprintf("%.3f", co_no[, 1]),  p_no  = fmt_p(co_no[, 4]),
+  row.names = nice[rownames(co_all)]
+)
+kable(car_tab, format = "pipe", col.names = c("Estimate (all 149)", "p-value (all 149)",
+                             "Estimate (no CAR)", "p-value (no CAR)"),
+      align = "rrrr")
+```
+
+@tbl-car shows that this one country changes our conclusions. Without it, drinking water goes from significant to clearly not significant, GDP goes from borderline to significant, the measles coefficient is cut almost in half, and $R^2$ rises from 0.82 to 0.85. An influential point is only a problem if it is wrong or if it changes the story [@faraway2014, Ch. 6]. Here both are true, so we removed the Central African Republic from all further analysis. It was not drawn into the test set, so the test set is unchanged.
+
+## Transformations {#sec-transform}
+
+**Predictors.** The curved relationships for GDP and health spending in @fig-scatter, along with their strong right skew, suggested a log transformation. On the log scale both relationships are close to linear (@fig-log), so we replaced GDP and health spending with log GDP and log health expenditure. This also gives the coefficients a useful interpretation: the expected change in life expectancy when spending or income doubles.
+
+```{r}
+#| label: fig-log
+#| fig-cap: "Life expectancy against GDP per capita and health expenditure on the log scale (all countries with data). Both relationships are roughly linear after the transformation."
+#| fig-width: 9
+#| fig-height: 3.8
+par(mfrow = c(1, 2), mar = c(4.5, 4.5, 1, 1))
+plot(life_expectancy ~ log(gdp), data = wdi, pch = 20, col = "gray40",
+     xlab = "log(GDP per capita)", ylab = "Life expectancy")
+plot(life_expectancy ~ log(health_expenditure), data = wdi, pch = 20, col = "gray40",
+     xlab = "log(Health expenditure per capita)", ylab = "Life expectancy")
+par(mfrow = c(1, 1))
+```
+
+**Response.** A Box-Cox analysis of the initial model suggested a power of about $\lambda$ = 3.4 (95% interval 2.7 to 4.3), reflecting the left skew of life expectancy. Cubing life expectancy would make every coefficient hard to interpret, so we kept the response in years and planned to recheck once the predictors were transformed. After the log transformations and removing the Central African Republic, the evidence for transforming the response mostly disappears (@sec-final).
+
+```{r}
+#| label: boxcox
+bc_init <- MASS::boxcox(lmod_init, lambda = seq(0, 6, 0.05), plotit = FALSE)
+```
+
+## Refitting the full model
+
+```{r}
+#| label: full-model
+lmod_full <- lm(full_formula, data = train)
+lmod_rlm  <- MASS::rlm(full_formula, data = train)
+n <- nobs(lmod_full)
+p <- length(coef(lmod_full))
+```
+
+```{r}
+#| label: tbl-full
+#| tbl-cap: "Full model with log GDP and log health expenditure (148 training countries). VIF is the variance inflation factor. The last column refits the model with Huber robust regression, which downweights countries with large residuals."
+sf <- summary(lmod_full)$coefficients[-1, ]
+full_tab <- data.frame(
+  Estimate = sprintf("%.3f", sf[, 1]),
+  SE       = sprintf("%.3f", sf[, 2]),
+  p        = fmt_p(sf[, 4]),
+  VIF      = sprintf("%.1f", vif(lmod_full)),
+  Robust   = sprintf("%.3f", coef(lmod_rlm)[-1]),
+  row.names = nice[rownames(sf)]
+)
+kable(full_tab, format = "pipe", col.names = c("Estimate", "SE", "p-value", "VIF", "Robust estimate"),
+      align = "rrrrr")
+```
+
+With both changes, the full six-predictor model explains about 85% of the variation in life expectancy ($R^2$ = 0.853, adjusted $R^2$ = 0.847), and the residual standard error drops from 3.6 to 3.0 years (@tbl-full). Only log health expenditure, sanitation, and measles immunization are significant.
+
+```{r}
+#| label: fig-full-diag
+#| fig-cap: "Diagnostics for the full model with logged predictors. Left: residuals against fitted values, with countries whose standardized residual exceeds 2.5 in absolute value labeled. Right: normal Q-Q plot. The heavy lower tail comes from a group of countries with much lower life expectancy than predicted."
+#| fig-width: 10
+#| fig-height: 4.2
+par(mfrow = c(1, 2), mar = c(4.5, 4.5, 2, 1))
+plot(fitted(lmod_full), residuals(lmod_full), xlab = "Fitted life expectancy",
+     ylab = "Residuals", main = "Residuals vs Fitted", pch = 20, col = "gray40")
+abline(h = 0, col = "red")
+big <- abs(rstandard(lmod_full)) > 2.5
+text(fitted(lmod_full)[big], residuals(lmod_full)[big], names(which(big)),
+     pos = 4, cex = 0.7)
+qqnorm(residuals(lmod_full), main = "Normal Q-Q Plot", pch = 20)
+qqline(residuals(lmod_full), col = "red")
+par(mfrow = c(1, 1))
+```
+
+**Constant variance and normality.** The residuals still spread out more for countries with low fitted life expectancy (@fig-full-diag), and the $\sqrt{|\hat\varepsilon|}$ test is significant (p $\approx$ 0.03). Normality is also rejected (Shapiro-Wilk p $\approx$ 0.0002). Unlike in the initial model, this is not caused by one point. It comes from a group of countries with much lower life expectancy than their spending and infrastructure would predict, mostly in southern Africa (Eswatini, South Africa, Botswana, and Namibia), plus Nigeria.
+
+**Unusual observations.** Eleven of 148 countries have $|r_i| > 2$, a bit more than the roughly 7 we would expect by chance. Eswatini is the only formal outlier: its studentized residual of $-4.0$ is beyond the Bonferroni cutoff of about 3.7 [@faraway2014, Sec. 6.2.2]. No single country dominates the fit anymore. The largest Cook's distance is Nigeria's, at about 0.15. Dropping Nigeria moves log GDP from 0.83 to 1.33 and log health expenditure from 2.70 to 2.32, but this reflects how collinear those two predictors are rather than Nigeria itself, and no conclusion changes.
+
+We kept these countries. The Central African Republic was removed because its value was almost certainly wrong. These values are real, and they are consistent with the region's HIV epidemic: @gona2020 report that Botswana, South Africa, Lesotho, Eswatini, and Mozambique had the highest share of deaths from HIV/AIDS among southern African countries in 2017, from 24% to 29% of all deaths. The match is not perfect (Mozambique is predicted well, and Lesotho is not in our complete-case data), so HIV is a likely explanation rather than a proven one. HIV prevalence is not in our data, so the model cannot account for it. Removing real observations to improve the fit would make our results look better than they are, so we keep them and treat the missing variable as a limitation.
+
+**Linearity.** Partial residual plots for the two logged predictors (@fig-partial) are roughly linear, with smoothed curves that follow the fitted lines. The strong curvature from @fig-scatter is gone, so the log transformations worked.
+
+```{r}
+#| label: fig-partial
+#| fig-cap: "Partial residual plots for log GDP and log health expenditure in the full model. The dashed smoothers follow the straight fitted lines, so no curvature remains."
+#| fig-width: 9
+#| fig-height: 3.8
+par(mfrow = c(1, 2), mar = c(4.5, 4.5, 1, 1))
+termplot(lmod_full, terms = c("log_gdp", "log_health_exp"), partial.resid = TRUE,
+         smooth = panel.smooth, col.res = "gray40")
+par(mfrow = c(1, 1))
+```
+
+## Collinearity {#sec-collinearity}
+
+Collinearity became the biggest problem after the log transformation (@tbl-full). Log GDP and log health expenditure are correlated at r = 0.96 in the training data, and their VIFs are about 15 and 14, up from about 7 and 6 on the original scale. Sanitation and drinking water have VIFs near 7. A VIF of 15 means the standard error is almost four times larger than it would be without collinearity ($\sqrt{15} \approx 3.9$). This explains why log GDP is not significant even though it is strongly related to life expectancy on its own: once health spending is in the model, GDP adds very little new information. It is also the main reason we needed model selection.
+
+## Remedial measures
+
+Because the residuals have a heavy lower tail, we refit the full model with Huber robust regression [@faraway2014, Sec. 8.4], which downweights countries with large residuals instead of removing them. The robust coefficients are close to the least squares ones (last column of @tbl-full), and the same three predictors stand out, so the outliers make the residuals non-normal without changing what the model says. We considered weighted least squares for the uneven variance, but the extra spread comes from a handful of countries rather than a smooth trend in the fitted values, so there was no natural choice of weights. With 148 countries, the t-tests and F-tests are also fairly robust to moderate non-normality, and cross-validation does not rely on normality at all.
+
+## Model selection and validation plan
+
+Starting from the full model, we used three types of selection methods from class [@faraway2014, Ch. 10 and 11]:
+
+1. **Testing-based:** backward elimination, removing the predictor with the largest p-value above 0.05 and refitting until all remaining predictors are significant.
+2. **Criterion-based:** best subsets with `regsubsets`, which checks all 63 possible models, compared using adjusted $R^2$, Mallows' $C_p$, AIC, and BIC, plus stepwise search with `step()` under both the AIC and BIC penalties.
+3. **Shrinkage:** the lasso, fit with the `lars` package, with the amount of shrinkage chosen by 10-fold cross-validation.
+
+We then compared the candidate models by 10-fold cross-validation on the 148 training countries, summarizing prediction error with the root mean squared error (RMSE) in years. Every model used the same fold assignment, so differences in CV error reflect the models rather than how the countries happened to be split. The 8 test countries were not touched until the final model was chosen.
+
+# Empirical Results
+
+## Variable selection
+
+```{r}
+#| label: selection
+# 1. Backward elimination (same steps as model_selection.qmd)
+lmod_b1 <- update(lmod_full, . ~ . - undernourishment)
+lmod_b2 <- update(lmod_b1, . ~ . - drinking_water)
+lmod_b3 <- update(lmod_b2, . ~ . - log_gdp)
+
+# 2. Best subsets
+b  <- regsubsets(full_formula, data = train)
+rs <- summary(b)
+n_params <- 2:7
+aic_sub  <- n * log(rs$rss / n) + 2 * n_params
+
+# 3. Stepwise AIC and BIC
+step_aic <- step(lmod_full, trace = 0)
+step_bic <- step(lmod_full, k = log(n), trace = 0)
+
+# 4. Lasso with 10-fold CV
+pred_names <- c("log_gdp", "log_health_exp", "sanitation", "drinking_water",
+                "measles_immunization", "undernourishment")
+trainx <- as.matrix(train[, pred_names])
+trainy <- train$life_expectancy
+lasso_mod <- lars(trainx, trainy)
+set.seed(47)
+cv_lasso  <- cv.lars(trainx, trainy, K = 10, plot.it = FALSE)
+opt_frac  <- cv_lasso$index[which.min(cv_lasso$cv)]
+lasso_coef <- predict(lasso_mod, s = opt_frac, type = "coef", mode = "fraction")$coef
+```
+
+**Backward elimination** removed undernourishment (p = 0.48), then drinking water (p = 0.36), then log GDP (p = 0.44), leaving **log health expenditure, sanitation, and measles immunization**, all significant at the 0.05 level.
+
+```{r}
+#| label: tbl-subsets
+#| tbl-cap: "Best model of each size from best subsets selection. AIC is computed as $n \\log(RSS/n) + 2p$ and BIC is as reported by regsubsets, so neither is on the same scale as R's AIC() and BIC() in the next table; only differences within a column matter. Bold marks the best value of each criterion."
+short_pred <- c(log_gdp = "log GDP", log_health_exp = "log health",
+                sanitation = "sanitation", drinking_water = "water",
+                measles_immunization = "measles", undernourishment = "undernourishment")
+in_model <- apply(rs$which[, -1], 1, function(r)
+  paste(short_pred[colnames(rs$which)[-1][r]], collapse = ", "))
+bold_best <- function(x, best, digits) {
+  out <- formatC(x, format = "f", digits = digits)
+  out[best] <- paste0("**", out[best], "**")
+  out
+}
+sub_tab <- data.frame(
+  Size  = 1:6,
+  Predictors = in_model,
+  adjr2 = bold_best(rs$adjr2, which.max(rs$adjr2), 4),
+  cp    = bold_best(rs$cp, 3, 2),     # smallest model with Cp below p
+  aic   = bold_best(aic_sub, which.min(aic_sub), 2),
+  bic   = bold_best(rs$bic, which.min(rs$bic), 2)
+)
+kable(sub_tab, format = "pipe", col.names = c("Size", "Predictors", "Adj. $R^2$", "$C_p$", "AIC", "BIC"),
+      align = "clrrrr", row.names = FALSE)
+```
+
+**Best subsets** (@tbl-subsets) agrees. Adjusted $R^2$, $C_p$, and AIC all choose the same three-predictor model. It is the smallest model with $C_p$ below the number of parameters (2.9 compared to 4). BIC, which penalizes extra predictors most heavily, prefers the two-predictor model with just log health expenditure and sanitation, though the two are nearly tied under BIC. Two patterns stand out: the best model of every size includes log health expenditure, and every model with two or more predictors includes sanitation. **Stepwise search** gave the same answers. Stepwise AIC dropped the same three variables in the same order, and stepwise BIC went one step further and dropped measles.
+
+**The lasso** took a different approach. As the penalty is relaxed, log health expenditure enters first, followed by sanitation, then log GDP and measles, with undernourishment and drinking water last. Cross-validation chose a fraction of about 0.92, where all six coefficients are still nonzero, so the lasso shrinks coefficients rather than dropping predictors. The weakest predictors are shrunk the most (drinking water from $-0.031$ to $-0.013$, undernourishment from 0.028 to 0.020). The CV error curve was nearly flat over a wide range of fractions, another sign that several nearby models predict about equally well.
+
+Across all methods, log GDP was dropped by every testing- and criterion-based method. This does not mean income is unrelated to life expectancy. It means that once health spending is in the model, GDP adds almost nothing, which we test directly in @sec-rq2.
+
+## Comparing candidate models with cross-validation
+
+```{r}
+#| label: cv
+candidates <- list(
+  full     = full_formula,
+  three    = life_expectancy ~ log_health_exp + sanitation + measles_immunization,
+  two      = life_expectancy ~ log_health_exp + sanitation,
+  gdp_only = life_expectancy ~ log_gdp
+)
+
+cv_rmse <- function(formula) {
+  sq_err <- numeric(nrow(train))
+  for (k in 1:10) {
+    fit  <- lm(formula, data = train[folds != k, ])
+    pred <- predict(fit, newdata = train[folds == k, ])
+    sq_err[folds == k] <- (train$life_expectancy[folds == k] - pred)^2
+  }
+  sqrt(mean(sq_err))
+}
+
+lasso_sq_err <- numeric(nrow(train))
+for (k in 1:10) {
+  fit  <- lars(trainx[folds != k, ], trainy[folds != k])
+  pred <- predict(fit, trainx[folds == k, ], s = opt_frac, mode = "fraction")$fit
+  lasso_sq_err[folds == k] <- (trainy[folds == k] - pred)^2
+}
+lasso_cv_rmse <- sqrt(mean(lasso_sq_err))
+
+fits <- lapply(candidates, lm, data = train)
+comparison <- data.frame(
+  predictors = sapply(fits, function(m) length(coef(m)) - 1),
+  adj_r2     = sapply(fits, function(m) summary(m)$adj.r.squared),
+  AIC        = sapply(fits, AIC),
+  BIC        = sapply(fits, BIC),
+  cv_rmse    = sapply(candidates, cv_rmse)
+)
+comparison["lasso", ] <- c(sum(lasso_coef != 0), NA, NA, NA, lasso_cv_rmse)
+comparison <- comparison[order(comparison$cv_rmse), ]
+```
+
+```{r}
+#| label: tbl-cv
+#| tbl-cap: "Candidate models compared on the 148 training countries. CV RMSE is the 10-fold cross-validated root mean squared prediction error in years, using the same folds for every model. AIC and BIC are from R's AIC() and BIC(). Adjusted $R^2$, AIC, and BIC are not defined in the usual way for the lasso."
+model_names <- c(two = "Two-predictor (log health, sanitation)",
+                 three = "Three-predictor (adds measles)",
+                 lasso = "Lasso (all six, shrunk)",
+                 full = "Full (all six)",
+                 gdp_only = "GDP only (log GDP)")
+cv_tab <- data.frame(
+  Model = model_names[rownames(comparison)],
+  Predictors = comparison$predictors,
+  adj_r2 = ifelse(is.na(comparison$adj_r2), "", sprintf("%.3f", comparison$adj_r2)),
+  AIC = ifelse(is.na(comparison$AIC), "", sprintf("%.1f", comparison$AIC)),
+  BIC = ifelse(is.na(comparison$BIC), "", sprintf("%.1f", comparison$BIC)),
+  CV = sprintf("%.3f", comparison$cv_rmse)
+)
+kable(cv_tab, format = "pipe", col.names = c("Model", "Predictors", "Adj. $R^2$", "AIC", "BIC",
+                            "CV RMSE"),
+      align = "lcrrrr", row.names = FALSE)
+```
+
+@tbl-cv compares the candidates. The two-predictor model has the lowest CV error (3.026 years), with the three-predictor model essentially tied (3.037). That difference of about 0.01 years is tiny compared to the typical prediction error of 3 years and could easily reverse with a different random split. The lasso (3.079) and the full model (3.087) do slightly worse. The extra predictors in the full model add noise rather than predictive power, which is the cost of including redundant, collinear variables. The GDP-only model is clearly the worst (3.656), with errors about 20% larger than the models with public health variables.
+
+```{r}
+#| label: two-vs-three
+lmod_two   <- lm(candidates$two, data = train)
+lmod_final <- lm(candidates$three, data = train)
+a_23 <- anova(lmod_two, lmod_final)
+```
+
+**Choosing the final model.** Since the two-predictor and three-predictor models predict equally well, we used the other evidence to choose between them, and we chose the **three-predictor model with log health expenditure, sanitation, and measles immunization** for three reasons:
+
+- **Most methods selected it.** Backward elimination, adjusted $R^2$, $C_p$, AIC, and stepwise AIC all chose this model. Only BIC preferred the smaller one.
+- **Measles adds to the fit.** A nested F-test shows that adding measles immunization to the two-predictor model significantly reduces the residual sum of squares, from 1304.8 to 1266.0 (F = 4.42 on 1 and 144 df, p = 0.037).
+- **It better answers our first research question.** Immunization is a direct public health intervention, so keeping it tells us more about which public health factors matter.
+
+The two-predictor model remains a valid, simpler alternative, and the coefficients for health spending and sanitation are nearly identical in both models, so our main conclusions do not depend on this choice.
+
+## The final model {#sec-final}
+
+```{r}
+#| label: tbl-final
+#| tbl-cap: "Final model: life expectancy on log health expenditure, basic sanitation, and measles immunization (148 training countries, $R^2$ = 0.851). The effect column rescales each coefficient and its CI to a more natural unit: a doubling of health spending, or a 10 percentage point increase in sanitation or measles coverage. Standardized coefficients come from refitting with all variables scaled to mean 0 and SD 1."
+sfin  <- summary(lmod_final)$coefficients[-1, ]
+cifin <- confint(lmod_final)[-1, ]
+lmod_std <- lm(scale(life_expectancy) ~ scale(log_health_exp) + scale(sanitation) +
+                 scale(measles_immunization), data = train)
+unit <- c(log(2), 10, 10)
+final_tab <- data.frame(
+  Estimate = sprintf("%.3f", sfin[, 1]),
+  CI       = sprintf("%.3f to %.3f", cifin[, 1], cifin[, 2]),
+  p        = fmt_p(sfin[, 4]),
+  Effect   = sprintf("%.2f (%.2f to %.2f)", unit * sfin[, 1], unit * cifin[, 1],
+                     unit * cifin[, 2]),
+  Std      = sprintf("%.3f", coef(lmod_std)[-1]),
+  row.names = nice[rownames(sfin)]
+)
+kable(final_tab, format = "pipe", col.names = c("Estimate", "95% CI", "p-value",
+                               "Effect (95% CI)", "Standardized"),
+      align = "rrrrr")
+```
+
+```{r}
+#| label: final-checks
+bc_final <- MASS::boxcox(lmod_final, lambda = seq(-1, 5, 0.01), plotit = FALSE)
+```
+
+The final model explains about 85% of the variation in life expectancy ($R^2$ = 0.851, adjusted $R^2$ = 0.848, residual standard error 3.0 years), almost exactly as much as the full model with half the predictors (@tbl-final). Holding the other two predictors constant:
+
+**Log health expenditure ($\hat\beta$ = 3.15, 95% CI: 2.53 to 3.77, p < 0.001).** Doubling health spending per person is associated with about 2.2 more years of life expectancy (95% CI: 1.75 to 2.61). Because of the log, this has diminishing returns built in: going from \$100 to \$200 per person is associated with the same gain as going from \$2,000 to \$4,000, which matches the leveling off in @fig-scatter. It also has the largest standardized coefficient (0.58), so it is the strongest predictor on a common scale. We read this coefficient carefully, though. Health spending and GDP are very highly correlated in our data (r = 0.96), so this coefficient likely reflects a country's overall wealth and development, not just what it spends on health care.
+
+**Basic sanitation ($\hat\beta$ = 0.087, 95% CI: 0.054 to 0.120, p < 0.001).** A 10 percentage point increase in the share of people using at least basic sanitation is associated with about 0.9 more years of life expectancy (95% CI: 0.54 to 1.20). This fits with the estimate from @wolf2023 that safe water, sanitation, and hygiene could have prevented about 1.4 million deaths in 2019. Drinking water dropped out of the model, but that does not mean it is unimportant. Sanitation and water are correlated at 0.91, so once sanitation is in the model, water carries almost no new information. Sanitation probably also stands in for broader infrastructure and urbanization, which would help explain why it was the single predictor most correlated with life expectancy.
+
+**Measles immunization ($\hat\beta$ = 0.049, 95% CI: 0.003 to 0.096, p = 0.037).** A 10 percentage point increase in measles coverage is associated with about 0.5 more years of life expectancy (95% CI: 0.03 to 0.96). This is the smallest and least certain effect (standardized coefficient 0.09), and the lower end of its interval is close to zero. That surprised us at first, given that measles vaccination accounts for more lives saved than any other vaccine [@shattock2024]. A likely explanation is that most countries already have high coverage (half are at 92% or higher), leaving little variation for the model to work with. Immunization rates may also partly reflect the same health system strength that health spending already captures.
+
+**Diagnostics for the final model.** Dropping predictors did not create new problems. All three VIFs are below 4 (3.3, 3.8, and 1.6), so the coefficients are now stable. The residual plots look like the full model's: no curvature, a heavy lower tail (Shapiro-Wilk p $\approx$ 0.0004), and somewhat more spread at low fitted values, though the formal test is now borderline (p $\approx$ 0.06). Eswatini is still the only Bonferroni outlier, and the largest Cook's distance is about 0.16 (Papua New Guinea). Finally, the Box-Cox estimate for the final model is about $\lambda$ = 1.9 with a 95% interval of about 0.9 to 3.0. This interval includes 1, so after logging the predictors and removing the data error, there is no longer strong evidence that the response needs a transformation, which supports keeping life expectancy in years.
+
+Two cautions apply to all of these intervals and p-values. Because we chose the predictors using the same data we used to estimate them, the p-values overstate the evidence and the intervals are probably too narrow [@faraway2014, Ch. 10]. This matters most for measles, whose p-value is closest to 0.05. And because the residuals are not normal, the intervals are approximate, although the robust regression results suggest the estimates themselves are reliable.
+
+## Research question 2: explanatory power beyond GDP {#sec-rq2}
+
+```{r}
+#| label: rq2
+lmod_gdp   <- lm(life_expectancy ~ log_gdp, data = train)
+a_gdp_full <- anova(lmod_gdp, lmod_full)
+a_reverse  <- anova(lmod_final, update(lmod_final, . ~ . + log_gdp))
+```
+
+```{r}
+#| label: tbl-rq2
+#| tbl-cap: "Nested F-tests for research question 2. The first adds the five public health predictors to a model with log GDP alone. The second adds log GDP to the final model."
+rq2_tab <- data.frame(
+  Test = c("Add 5 public health predictors to log GDP",
+           "Add log GDP to the final model"),
+  RSS  = sprintf("%.1f to %.1f", c(a_gdp_full$RSS[1], a_reverse$RSS[1]),
+                 c(a_gdp_full$RSS[2], a_reverse$RSS[2])),
+  F    = sprintf("%.2f", c(a_gdp_full$F[2], a_reverse$F[2])),
+  df   = c(paste(a_gdp_full$Df[2], "and", a_gdp_full$Res.Df[2]),
+           paste(a_reverse$Df[2], "and", a_reverse$Res.Df[2])),
+  p    = fmt_p(c(a_gdp_full$`Pr(>F)`[2], a_reverse$`Pr(>F)`[2]))
+)
+kable(rq2_tab, format = "pipe", col.names = c("Test", "RSS", "F", "df", "p-value"),
+      align = "lrrrr", row.names = FALSE)
+```
+
+On its own, log GDP is a strong predictor: it explains 77% of the variation in life expectancy ($R^2$ = 0.773, adjusted $R^2$ = 0.771), and doubling GDP per capita is associated with about 4.1 more years. Adding the five public health predictors raises $R^2$ to 0.853, an additional 8 percentage points of variation explained. The nested F-test in @tbl-rq2 confirms this is far more than chance (F = 15.44 on 5 and 141 df, p < 0.001), so we reject the null hypothesis that the public health coefficients are all zero. The improvement holds up out of sample too: the GDP-only model's CV error is 3.66 years compared to 3.04 for the final model.
+
+The reverse test is just as informative. Adding log GDP to the final model does not improve it (p = 0.44), and in the full model GDP's coefficient drops to 0.83 years per unit of log GDP and is not significant. In other words, public health variables explain a lot beyond GDP, but GDP explains almost nothing beyond them. We do not read this as income being unimportant. GDP and health spending are so closely linked (r = 0.96) that the data cannot separate them, and health spending carries the same information plus a little more. The result is consistent with @preston1975 and @cutler2006: income matters for life expectancy largely through what it pays for, like health care, sanitation, and vaccines.
+
+## Forecasting the held-out countries {#sec-forecast}
+
+```{r}
+#| label: forecast
+pred <- predict(lmod_final, newdata = test, interval = "prediction", level = 0.95)
+forecasts <- data.frame(
+  Country   = rownames(test),
+  Actual    = test$life_expectancy,
+  Predicted = pred[, "fit"],
+  Lower     = pred[, "lwr"],
+  Upper     = pred[, "upr"],
+  Error     = test$life_expectancy - pred[, "fit"],
+  row.names = NULL
+)
+rmse   <- sqrt(mean(forecasts$Error^2))
+mae    <- mean(abs(forecasts$Error))
+inside <- forecasts$Actual >= forecasts$Lower & forecasts$Actual <= forecasts$Upper
+
+# test error for the other candidates, for comparison only (not used for selection)
+test_rmse <- sapply(fits, function(m)
+  sqrt(mean((test$life_expectancy - predict(m, newdata = test))^2)))
+```
+
+```{r}
+#| label: tbl-forecast
+#| tbl-cap: "Final model predictions for the 8 held-out countries with 95% prediction intervals. Error is actual minus predicted, so a positive error means the model underpredicted life expectancy."
+kable(forecasts, format = "pipe", digits = 2,
+      col.names = c("Country", "Actual", "Predicted", "Lower 95%", "Upper 95%", "Error"))
+```
+
+```{r}
+#| label: fig-forecast
+#| fig-cap: "Predicted (blue) and actual (red) life expectancy for the held-out countries, with 95% prediction intervals. Vanuatu is the only country outside its interval."
+#| fig-width: 8
+#| fig-height: 4.2
+par(mar = c(4, 12, 1, 1))
+y <- rev(seq_len(nrow(forecasts)))
+plot(forecasts$Predicted, y, type = "n", yaxt = "n", ylab = "",
+     xlim = range(forecasts$Lower, forecasts$Upper, forecasts$Actual),
+     ylim = c(0.5, nrow(forecasts) + 1.5),
+     xlab = "Life expectancy (years)")
+axis(2, at = y, labels = forecasts$Country, las = 1, cex.axis = 0.8)
+segments(forecasts$Lower, y, forecasts$Upper, y, col = "gray50", lwd = 2)
+points(forecasts$Predicted, y, pch = 19, col = "steelblue")
+points(forecasts$Actual, y, pch = 17, col = "red3")
+legend("top", legend = c("Predicted", "Actual", "95% prediction interval"),
+       col = c("steelblue", "red3", "gray50"), pch = c(19, 17, NA),
+       lty = c(NA, NA, 1), horiz = TRUE, bty = "n", cex = 0.8)
+par(mar = c(5.1, 4.1, 4.1, 2.1))
+```
+
+Finally, we used the final model to predict the 8 countries we held out at the start (@tbl-forecast, @fig-forecast). We used prediction intervals rather than confidence intervals because we are predicting individual countries, not the average life expectancy of countries with given predictor values. The test RMSE is 3.66 years and the mean absolute error is 3.11 years. Seven of the 8 countries fall inside their 95% prediction intervals, which is about what we would expect, though 8 countries are too few to judge whether the intervals are well calibrated.
+
+The test error is higher than the CV error of 3.04 years, and one country explains the gap. Vanuatu's actual life expectancy is 70.8 years, 6.7 years above the prediction, and it is the only country outside its interval. That single miss accounts for about 42% of the total squared error; without it, the test RMSE would be 2.98, right in line with cross-validation. Vanuatu spends only about \$116 per person on health and only half its population uses basic sanitation, so the model expects much lower life expectancy. This looks like a regional pattern rather than bad luck. Its Pacific neighbors in the training data, the Solomon Islands and Papua New Guinea, also live about 6.5 to 7.5 years longer than the model predicts. Something about these countries that is not in our predictors, possibly diet, disease environment, or how health care is delivered, is raising their life expectancy.
+
+For comparison, the other candidates' test RMSEs were 3.70 (GDP only), 3.73 (full), and 3.93 (two-predictor). We did not use these to choose a model, and with only 8 countries one unusual case can reorder them, so the cross-validation results on 148 countries are the more reliable comparison.
+
+# Limitations and Conclusion {#sec-limitations}
+
+## Limitations
+
+**Observational, country-level data.** Our data are observational, so every coefficient is an association. We cannot say that raising health spending or sanitation would cause life expectancy to rise by the amounts we estimate. The data are also aggregated by country, so the results describe differences between countries and say nothing directly about individuals within them.
+
+**Omitted variables.** We only had six predictors, and life expectancy depends on much more. The clearest missing variable is HIV, which may explain several of our largest residuals in southern Africa [@gona2020]. Region, conflict, education, and disease environment are also missing, and the Pacific island results suggest at least one of these matters. Any omitted variable correlated with our predictors biases their coefficients. The health spending coefficient in particular likely absorbs part of the effect of income and broader development.
+
+**Measurement error.** Many WDI values are modeled estimates rather than direct measurements, and the Central African Republic shows that serious errors can make it into the data. Undernourishment is cut off at 2.5% for about a third of countries, which weakens any estimated effect it might have had.
+
+**Missing data.** Complete-case analysis dropped 57 of 214 countries, mostly small states and territories, but also countries such as Lesotho, which had one of the highest HIV burdens in the region [@gona2020]. If the dropped countries differ in how life expectancy relates to the predictors, our estimates could be biased, and our results apply best to larger countries.
+
+**Model assumptions and selection.** The residuals are non-normal, with somewhat uneven spread, so p-values and intervals are approximate. Our p-values and intervals also ignore the fact that we selected the model using the same data, so they likely overstate the evidence, especially for measles.
+
+**A single year.** We only looked at 2019. A cross-section cannot show whether improvements within a country are followed by longer lives.
+
+## Judgment calls
+
+Several decisions shaped our results. **Removing the Central African Republic** was the biggest one, and we think it is clearly justified by its impossible year-to-year swings, but it did change which predictors were significant in the initial model. **Keeping the southern African outliers** made the diagnostics look worse. We kept them because they are real and removing them would hide a real limitation of the model. **Keeping life expectancy in years** went against the initial Box-Cox result, but the final model's Box-Cox interval includes 1, so we feel comfortable with the more interpretable choice. Finally, **choosing three predictors over two** was a close call that cross-validation could not settle. Both models lead to the same conclusions about health spending and sanitation.
+
+## Future research
+
+The most useful next steps would be adding HIV prevalence and region as predictors, which would directly test the explanations we gave for our largest residuals, and using data from several years, as @roffia2023 did, to look at changes within countries over time. Multiple imputation [@faraway2014, Ch. 13] could bring back many of the 57 dropped countries, especially the 21 that are missing only undernourishment, and weighted least squares could be revisited once the omitted variables are added.
+
+## Conclusion
+
+Across 148 countries, health spending, sanitation, and measles immunization together explained about 85% of the variation in life expectancy in 2019. Doubling health spending per person was associated with about 2.2 more years of life expectancy, a 10 point increase in basic sanitation with about 0.9 years, and a 10 point increase in measles coverage with about 0.5 years. GDP per capita is strongly related to life expectancy on its own, but public health indicators explained substantially more variation, while GDP explained almost nothing beyond them. In line with Preston's original finding, our results suggest that a country's income matters for its life expectancy largely through what that income provides. The model predicted most held-out countries within a few years, and its biggest misses, in southern Africa and the Pacific islands, show where the next round of variables should come from.
+
+# Code availability {.unnumbered}
+
+All results in this paper are produced by the R code in this document, which is hidden in the PDF. It reads `wdi_2019.csv` and reproduces every table and figure. The step-by-step analysis files (`setup.qmd`, `preliminary_analysis(Laila + Ian).qmd`, `diagnostics.qmd`, `model_selection.qmd`, `RQ2.qmd`, and `part6_forecasting.qmd`) contain the same code with full R output.
+
+# References {.unnumbered}
+
+::: {#refs}
+:::
