@@ -104,7 +104,7 @@ stopifnot(nrow(wdi) == 214, nrow(wdi_cc) == 157, nrow(train) == 148, nrow(test) 
 
 # Abstract {.unnumbered}
 
-Wealthier countries tend to live longer, however, countries with similar incomes can differ by decades in life expectancy. Using 2019 World Development Indicators for 157 countries, we asked which economic and public health factors are most strongly associated with life expectancy, and whether public health indicators explain variation beyond GDP per capita alone. We held out 8 countries (5%) for forecasting, removed one likely data error, and log-transformed GDP and health spending. Backward elimination, best subsets (adjusted $R^2$, Mallows' $C_p$, AIC), and stepwise AIC all selected a three-predictor model with log health expenditure, basic sanitation, and measles immunization ($R^2$ = 0.851), and 10-fold cross-validation rated it essentially tied with the best alternative. Doubling health spending per person was associated with about 2.2 more years of life expectancy, a 10 percentage point increase in sanitation with about 0.9 more years, and a 10 point increase in measles coverage with about 0.5 more years. Adding the five public health predictors to a GDP-only model significantly improved the fit (F = 15.4, p < 0.001), while GDP added nothing once health spending, sanitation, and immunization were in the model (p = 0.44). On the held-out countries, the final model's typical prediction error was 3.7 years, and 7 of 8 countries fell inside their 95% prediction intervals. These results are associations, not causal effects, and several of the model's largest misses are southern African countries with severe HIV epidemics, which points to important omitted variables.
+Wealthier countries tend to live longer. However, countries with similar incomes can differ by decades in life expectancy. Using 2019 World Development Indicators for 157 countries, we asked which economic and public health factors are most strongly associated with life expectancy, and whether public health indicators explain variation beyond GDP per capita alone. We held out 8 countries (5%) for forecasting, removed one likely data error, and log-transformed GDP and health spending. Backward elimination, best subsets (adjusted $R^2$, Mallows' $C_p$, AIC), and stepwise AIC all selected a three-predictor model with log health expenditure, basic sanitation, and measles immunization ($R^2$ = 0.851), and 10-fold cross-validation rated it essentially tied with the best alternative. Doubling health spending per person was associated with about 2.2 more years of life expectancy, a 10 percentage point increase in sanitation with about 0.9 more years, and a 10 point increase in measles coverage with about 0.5 more years. Adding the five public health predictors to a GDP-only model significantly improved the fit (F = 15.4, p < 0.001), while GDP added nothing once health spending, sanitation, and immunization were in the model (p = 0.44). On the held-out countries, the final model's typical prediction error was 3.7 years, and 7 of 8 countries fell inside their 95% prediction intervals. These results are associations, not causal effects, and several of the model's largest misses are southern African countries with severe HIV epidemics, which points to important omitted variables.
 
 # Introduction
 
@@ -319,7 +319,7 @@ kable(full_tab, format = "pipe", col.names = c("Estimate", "SE", "p-value", "VIF
       align = "rrrrr")
 ```
 
-With both changes, the full six-predictor model explains about 85% of the variation in life expectancy ($R^2$ = 0.853, adjusted $R^2$ = 0.847), and the residual standard error drops from 3.6 to 3.0 years (@tbl-full). Only log health expenditure, sanitation, and measles immunization are significant.
+ With both changes, the full six-predictor model explains about 85% of the variation in life expectancy ($R^2$ = 0.853, adjusted $R^2$ = 0.847), and the residual standard error drops from 3.6 to 3.0 years (@tbl-full). Only log health expenditure, sanitation, and measles immunization are significant.
 
 ```{r}
 #| label: fig-full-diag
@@ -549,13 +549,26 @@ kable(final_tab, format = "pipe", col.names = c("Estimate", "95% CI", "p-value",
 bc_final <- MASS::boxcox(lmod_final, lambda = seq(-1, 5, 0.01), plotit = FALSE)
 ```
 
+The fitted regression model is
+
+$$
+\widehat{LE}_i = 40.844 + 3.149\log(H_i)
++ 0.087S_i + 0.049M_i,
+$$
+
+where $H_i$ is health expenditure per capita,
+$S_i$ is basic sanitation coverage, and $M_i$
+is measles immunization coverage for country $i$.
+Both coverage variables are measured on a scale
+from 0 to 100.
+
 The final model explains about 85% of the variation in life expectancy ($R^2$ = 0.851, adjusted $R^2$ = 0.848, residual standard error 3.0 years), almost exactly as much as the full model with half the predictors (@tbl-final). Holding the other two predictors constant:
 
 **Log health expenditure ($\hat\beta$ = 3.15, 95% CI: 2.53 to 3.77, p < 0.001).** Doubling health spending per person is associated with about 2.2 more years of life expectancy (95% CI: 1.75 to 2.61). Because of the log transformation, this has diminishing returns built in: going from \$100 to \$200 per person is associated with the same gain as going from \$2,000 to \$4,000, which matches the leveling off in @fig-scatter. It also has the largest standardized coefficient (0.58), so it is the strongest predictor on a common scale. We read this coefficient carefully, though. Health spending and GDP are very highly correlated in our data (r = 0.96), so this coefficient likely reflects a country's overall wealth and development, not just what it spends on health care.
 
 **Basic sanitation ($\hat\beta$ = 0.087, 95% CI: 0.054 to 0.120, p < 0.001).** A 10 percentage point increase in the share of people using at least basic sanitation is associated with about 0.9 more years of life expectancy (95% CI: 0.54 to 1.20). This fits with the estimate from @wolf2023 that safe water, sanitation, and hygiene could have prevented about 1.4 million deaths in 2019. Drinking water dropped out of the model, but that does not mean it is unimportant. Sanitation and water are correlated at 0.91, so once sanitation is in the model, water carries almost no new information. Sanitation probably also stands in for broader infrastructure and urbanization, which would help explain why it was the single predictor most correlated with life expectancy.
 
-**Measles immunization ($\hat\beta$ = 0.049, 95% CI: 0.003 to 0.096, p = 0.037).** A 10 percentage point increase in measles coverage is associated with about 0.5 more years of life expectancy (95% CI: 0.03 to 0.96). This is the smallest and least certain effect (standardized coefficient 0.09), and the lower end of its interval is close to zero. That surprised us at first, given that measles vaccination accounts for more lives saved than any other vaccine [@shattock2024]. A likely explanation is that most countries already have high coverage (half are at 92% or higher), leaving little variation for the model to work with. Immunization rates may also partly reflect the same health system strength that already captured by health spending.
+**Measles immunization ($\hat\beta$ = 0.049, 95% CI: 0.003 to 0.096, p = 0.037).** A 10 percentage point increase in measles coverage is associated with about 0.5 more years of life expectancy (95% CI: 0.03 to 0.96). This is the smallest and least certain effect (standardized coefficient 0.09), and the lower end of its interval is close to zero. That surprised us at first, given that measles vaccination accounts for more lives saved than any other vaccine [@shattock2024]. A likely explanation is that most countries already have high coverage (half are at 92% or higher), leaving little variation for the model to work with. Immunization rates may also partly reflect the same health system strength that is already captured by health spending.
 
 **Diagnostics for the final model.** Dropping predictors did not create new problems. All three VIFs are below 4 (3.3, 3.8, and 1.6), so the coefficients are now stable. The residual plots look like the full model's: no curvature, a heavy lower tail (Shapiro-Wilk p $\approx$ 0.0004), and somewhat more spread at low fitted values, though the formal test is now borderline (p $\approx$ 0.06). Eswatini is still the only Bonferroni outlier, and the largest Cook's distance is about 0.16 (Papua New Guinea). Finally, the Box-Cox estimate for the final model is about $\lambda$ = 1.9 with a 95% interval of about 0.9 to 3.0. This interval includes 1, so after logging the predictors and removing the data error, there is no longer strong evidence that the response needs a transformation, which supports keeping life expectancy in years.
 
@@ -587,9 +600,9 @@ kable(rq2_tab, format = "pipe", col.names = c("Test", "RSS", "F", "df", "p-value
       align = "lrrrr", row.names = FALSE)
 ```
 
-On its own, log GDP is a strong predictor: it explains 77% of the variation in life expectancy ($R^2$ = 0.773, adjusted $R^2$ = 0.771), and doubling GDP per capita is associated with about 4.1 more years. Adding the five public health predictors raises $R^2$ to 0.853, an additional 8 percentage points of variation explained. The nested F-test in @tbl-rq2 confirms this is far more than chance (F = 15.44 on 5 and 141 df, p < 0.001), so we reject the null hypothesis that the public health coefficients are all zero. The improvement holds up out of sample as well: the GDP-only model's CV error is 3.66 years compared to 3.04 for the final model.
+On its own, log GDP is a strong predictor: it explains 77% of the variation in life expectancy ($R^2$ = 0.773, adjusted $R^2$ = 0.771), and doubling GDP per capita is associated with about 4.1 more years. Adding the five public health predictors raises $R^2$ to 0.853, an additional 8 percentage points of variation explained. The nested F-test in @tbl-rq2 confirms this is far more than chance (F = 15.44 on 5 and 141 df, p < 0.001), so we reject the null hypothesis that the public health coefficients are all zero. The final model reduced cross-validated RMSE by approximately 17% compared to the GDP-only model. The public health variables therefore improved both the explanatory and predictive performance of the model.
 
-The reverse test is equally informative. Adding log GDP to the final model does not improve it (p = 0.44), and in the full model GDP's coefficient drops to 0.83 years per unit of log GDP and is not significant. In other words, public health variables explain a statistically significant amount of variation beyond GDP, but GDP explains very little addtional variation once public health variables are included in the model. We do not read this as income being unimportant. GDP and health spending are so closely correlated (r = 0.96) making it difficult to separate their individual associations with life expectancy. Health spending captures much of the same information provided by GDP, while offering some additional explanatory power. The result is consistent with @preston1975 and @cutler2006: income matters for life expectancy largely through what it pays for, such as health care, sanitation, and vaccines.
+The reverse test is equally informative. Adding log GDP to the final model does not improve it (p = 0.44), and in the full model GDP's coefficient drops to 0.83 years per unit of log GDP and is not significant. In other words, public health variables explain a statistically significant amount of variation beyond GDP, but GDP explains very little additional variation once public health variables are included in the model. We do not read this as income being unimportant. GDP and health spending are so closely correlated (r = 0.96) making it difficult to separate their individual associations with life expectancy. Health spending captures much of the same information provided by GDP, while offering some additional explanatory power. The result is consistent with @preston1975 and @cutler2006: income matters for life expectancy largely through what it pays for, such as health care, sanitation, and vaccines.
 
 ## Forecasting the held-out countries {#sec-forecast}
 
@@ -648,6 +661,8 @@ The test error is higher than the CV error of 3.04 years, and one country explai
 
 For comparison, the other candidates' test RMSEs were 3.70 (GDP only), 3.73 (full), and 3.93 (two-predictor). We did not use these to choose a model, and with only 8 countries one unusual case can reorder them, so the cross-validation results on 148 countries are the more reliable comparison.
 
+Despite the improvement observed during cross-validation, the final model performed only marginally better than the GDP-only model on the eight held-out countries. This illustrates the difficulty of comparing predictive performance using such a small test set.
+
 # Limitations and Conclusion {#sec-limitations}
 
 ## Limitations
@@ -662,6 +677,8 @@ For comparison, the other candidates' test RMSEs were 3.70 (GDP only), 3.73 (ful
 
 **Model assumptions and selection.** The residuals are non-normal, with somewhat uneven spread, so p-values and intervals are approximate. Our p-values and intervals also ignore the fact that we selected the model using the same data, so they likely overstate the evidence, especially for measles.
 
+**Independence of observations.** Our model assumes that the errors associated with each country are independent. However, neighboring countries often share similar environments, economic conditions, and disease burdens. The residual patterns observed in southern Africa and the Pacific islands suggest that geographical dependence may be present. If this assumption is violated, our standard errors may not accurately reflect the uncertainty of our estimates.
+
 **A single year.** We only looked at 2019. A cross-section cannot show whether improvements within a country are followed by longer lives.
 
 ## Judgment calls
@@ -674,7 +691,7 @@ The most useful next steps would be adding HIV prevalence and region as predicto
 
 ## Conclusion
 
-Across 148 countries, health spending, sanitation, and measles immunization together explained about 85% of the variation in life expectancy in 2019. Doubling health spending per person was associated with about 2.2 more years of life expectancy, a 10 point increase in basic sanitation with about 0.9 years, and a 10 point increase in measles coverage with about 0.5 years. GDP per capita is strongly related to life expectancy on its own, but public health indicators explained substantially more variation, while GDP explained almost nothing beyond them. In line with Preston's original finding, our results suggest that a country's income matters for its life expectancy largely through what that income provides. The model predicted most held-out countries within a few years, and its biggest misses, in southern Africa and the Pacific islands, show where the next round of variables should come from.
+Across 148 countries, health spending, sanitation, and measles immunization together explained about 85% of the variation in life expectancy in 2019. Doubling health spending per person was associated with about 2.2 more years of life expectancy, a 10 percentage point increase in basic sanitation with about 0.9 years, and a 10 point increase in measles coverage with about 0.5 years. GDP per capita is strongly related to life expectancy on its own, but public health indicators explained substantially more variation, while GDP explained almost nothing beyond them. In line with Preston's original finding, our results suggest that a country's income matters for its life expectancy largely through what that income provides. The model predicted most held-out countries within a few years, and its biggest misses, in southern Africa and the Pacific islands, show where the next round of variables should come from.
 
 # Code availability {.unnumbered}
 
